@@ -1,7 +1,7 @@
 /* Notion「解析記録_DB」に貼れる形のテキスト生成（純粋関数）。
  * 1解析=1行。フィールド一覧（プロパティ転記用）＋ページ本文用Markdown。
  * 前回比較はブラウザ保存ではなくNotion記録で行う（ユーザー決定）。 */
-import { fmtVal, rangeText } from './render.js?v=0.3.9';
+import { fmtVal, rangeText } from './render.js?v=0.3.10-test1';
 
 export const NOTION_DB_URL =
   'https://app.notion.com/p/4347a2f3f62d8138b0dbec95edbc2cd2';

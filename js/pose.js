@@ -10,14 +10,14 @@
  * （GitHub Pages 等）でもそのまま動く。
  * MediaPipe は Apache License 2.0（帰属は README に記載）。
  * ===================================================================== */
-import { LM_IDX, LM_NAMES, createCropTracker, correctLegSwap } from './metrics.js?v=0.3.9';
-import { APP } from './config.js?v=0.3.9';
+import { LM_IDX, LM_NAMES, createCropTracker, correctLegSwap } from './metrics.js?v=0.3.10-test1';
+import { APP } from './config.js?v=0.3.10-test1';
 
 /* detectForVideo のタイムスタンプは単調増加が必要。品質確認→本解析、
  * 再解析でも巻き戻らないよう、呼び出しごとに進める。 */
 let tsCursor = 0;
 
-const TASKS_VISION_URL = new URL('../vendor/vision_bundle.mjs?v=0.3.9', import.meta.url).href;
+const TASKS_VISION_URL = new URL('../vendor/vision_bundle.mjs?v=0.3.10-test1', import.meta.url).href;
 const WASM_URL = new URL('../vendor/wasm', import.meta.url).href;
 const MODEL_URL = new URL('../vendor/pose_landmarker_full.task', import.meta.url).href;
 
@@ -146,6 +146,78 @@ export function loadVideoFile(video, file) {
   });
 }
 
+/* ---------- 高速化（テスト版 v0.3.10-test1）: 純粋ヘルパー ----------
+ * 1) キックの本解析範囲をインパクト推定の前後に絞る
+ * 2) 確認画面の粗い骨格（10fps）を本解析で再利用する
+ * 3) 人物が大きいときは姿勢推定の入力を256pxに落とす
+ * いずれもサンプル時刻の格子（i * stepSec）は変えないため、
+ * 絞った範囲・再利用フレームでも t は絶対時刻のまま一致する。 */
+
+/* インパクト推定時刻の優先順位: 軌道補間の接触時刻 > ボール動き出し
+ * > 足軌道のインパクト候補。どれも無ければ null（全範囲解析）。 */
+export function pickImpactEstimate({ tContact, tMotion, footImpactTime } = {}) {
+  for (const t of [tContact, tMotion, footImpactTime]) {
+    if (typeof t === 'number' && isFinite(t) && t >= 0) return t;
+  }
+  return null;
+}
+
+/* インパクト推定 est の [est-1.5s, est+0.8s] をサンプル格子に
+ * スナップして返す。最後の一歩（軸足接地の最大0.9s前）・助走・
+ * 力の伝わり（バックスイング0.7s前）・フォロースルー初期が入る幅。
+ * est が無い/不正なら null（呼び出し側は全範囲にする）。 */
+export function kickAnalysisRange(est, duration, stepSec) {
+  if (typeof est !== 'number' || !isFinite(est)
+    || !(duration > 0) || !(stepSec > 0)) return null;
+  const totalFull = Math.max(1, Math.floor(duration / stepSec));
+  const e = Math.max(0, Math.min(duration, est));
+  const firstIdx = Math.max(0, Math.floor((e - 1.5) / stepSec));
+  const lastIdx = Math.min(totalFull - 1, Math.ceil((e + 0.8) / stepSec));
+  if (lastIdx < firstIdx) return null;
+  return {
+    startSec: firstIdx * stepSec,
+    endSec: lastIdx * stepSec,
+    firstIdx, lastIdx, total: lastIdx - firstIdx + 1, totalFull,
+  };
+}
+
+/* 人物の高さ比（画面高に対する割合）が大きいときは入力256px。
+ * PoseLandmarker のランドマーク推定は内部でも256px入力のため、
+ * 人物が大きく写っていれば512pxで渡しても情報はほぼ増えない。
+ * 不明（null等）なら従来どおり512px。 */
+export function inputSizeForHeightRatio(heightRatio) {
+  return (typeof heightRatio === 'number' && isFinite(heightRatio)
+    && heightRatio >= 0.45) ? 256 : 512;
+}
+
+export function normalizeInputSize(v) {
+  return (typeof v === 'number' && isFinite(v) && v >= 128 && v <= 1024)
+    ? Math.round(v) : 512;
+}
+
+/* 再利用フレームの索引。名目時刻（ms丸め）→ フレーム。
+ * 寸法が本解析と違う・lm/cropが無いフレームは入れない
+ * （別動画・別解像度の骨格を混ぜないためのガード）。 */
+export function buildReuseMap(reuse, width, height) {
+  const map = new Map();
+  if (!reuse || !Array.isArray(reuse.frames)) return map;
+  if (reuse.width !== width || reuse.height !== height) return map;
+  for (const fr of reuse.frames) {
+    if (!fr || !fr.lm || !fr.crop || typeof fr.t !== 'number' || !isFinite(fr.t)) continue;
+    if (!(fr.crop.box > 0)) continue;
+    map.set(Math.round(fr.t * 1000), fr);
+  }
+  return map;
+}
+
+/* 名目時刻 t に一致する再利用フレーム（許容2ms。10fps格子と
+ * 30/60fps格子の一致点だけが当たる）。 */
+export function matchReuseFrame(map, t) {
+  if (!map || !map.size) return null;
+  const fr = map.get(Math.round(t * 1000));
+  return (fr && Math.abs(fr.t - t) <= 0.002) ? fr : null;
+}
+
 /* 動画全体をサンプリングしてランドマーク列を返す。
  * 戻り値: { frames, width, height, duration, detected }
  * frames[i] = { t, tActual, lm: {name:{x,y,vis}} | null, crop:{x0,y0,box} }
@@ -166,15 +238,43 @@ export async function processVideo(video, landmarker, opts) {
   if (!W || !H || !isFinite(duration) || duration <= 0) {
     throw new Error('動画の情報を取得できませんでした。別の動画で試してください。');
   }
-  const total = Math.max(1, Math.floor(duration / stepSec));
+  const totalFull = Math.max(1, Math.floor(duration / stepSec));
+  // 解析範囲（テスト版高速化）: startSec/endSec はサンプル格子
+  // （i * stepSec）に丸めて絶対インデックスで扱う。未指定なら全範囲。
+  // フレームの t は範囲を絞っても絶対時刻のまま。
+  let firstIdx = 0;
+  let lastIdx = totalFull - 1;
+  if (typeof opts.startSec === 'number' && isFinite(opts.startSec)) {
+    firstIdx = Math.max(0, Math.min(totalFull - 1, Math.round(opts.startSec / stepSec)));
+  }
+  if (typeof opts.endSec === 'number' && isFinite(opts.endSec)) {
+    lastIdx = Math.max(firstIdx,
+      Math.min(totalFull - 1, Math.round(opts.endSec / stepSec)));
+  }
+  const total = lastIdx - firstIdx + 1;
+  const inputSize = normalizeInputSize(opts.inputSize);
+  const reuseMap = buildReuseMap(opts.reuseFrames, W, H);
+  // インパクト前後の重要区間では再利用せず必ず推定する。確認画面の
+  // 骨格はクロップ追従の経路が本解析と違い、足が速く動く区間では
+  // わずかな差がインパクト時刻・角度をずらす（実測: インパクトが
+  // 93ms早く出た）。reuseExclude = { fromSec, toSec }。
+  const reuseAt = (i) => {
+    const t = i * stepSec;
+    const ex = opts.reuseExclude;
+    if (ex && typeof ex.fromSec === 'number' && typeof ex.toSec === 'number'
+      && t >= ex.fromSec && t <= ex.toSec) return null;
+    return matchReuseFrame(reuseMap, t);
+  };
   const tsBase = tsCursor;
-  tsCursor += Math.round(total * stepSec * 1000) + 1000; // 中止時も単調増加を保つ
+  tsCursor += Math.round(totalFull * stepSec * 1000) + 1000; // 中止時も単調増加を保つ
   const canvas = document.createElement('canvas');
-  canvas.width = 512; canvas.height = 512;
+  canvas.width = inputSize; canvas.height = inputSize;
   const ctx = canvas.getContext('2d');
   const tracker = createCropTracker(W, H, { missLimit: 15 });
   const frames = [];
   let detected = 0;
+  let reused = 0;
+  let inferred = 0;
   let lastYield = 0;
   let prevLm = null; // 左右入れ替わり補正用（直前に検出できたフレーム）
 
@@ -200,14 +300,56 @@ export async function processVideo(video, landmarker, opts) {
     return best;
   };
 
+  // 範囲の直前に再利用フレームがあれば、クロップ追従と人物選択を
+  // その位置から始める（範囲冒頭の探索ミスを防ぐ。フレーム自体は
+  // 解析範囲外なので結果には入れない）。
+  if (firstIdx > 0 && reuseMap.size) {
+    let seed = null;
+    for (const fr of reuseMap.values()) {
+      if (fr.t < firstIdx * stepSec && fr.t >= firstIdx * stepSec - 0.35
+        && (!seed || fr.t > seed.t)) seed = fr;
+    }
+    if (seed) {
+      tracker.update(seed.lm, seed.crop);
+      prevCenter = {
+        x: (seed.crop.x0 + ((seed.lm.l_hip.x + seed.lm.r_hip.x) / 2) * seed.crop.box) / W,
+        y: (seed.crop.y0 + ((seed.lm.l_hip.y + seed.lm.r_hip.y) / 2) * seed.crop.box) / H,
+      };
+    }
+  }
+
   // 現在の動画フレームを1サンプル分処理する
   const processSample = (i, actualTime) => {
     const t = Math.min(duration - 0.001, i * stepSec);
+    // 確認画面の粗い骨格が名目時刻で一致すれば推定を省いて再利用する。
+    // lm は保存時のクロップ基準なので crop もそのまま使う。
+    const reuse = reuseAt(i);
+    if (reuse) {
+      let lm = {};
+      for (const name of LM_NAMES) {
+        const p = reuse.lm[name];
+        lm[name] = p ? { x: p.x, y: p.y, vis: p.vis ?? 0 } : { x: 0, y: 0, vis: 0 };
+      }
+      lm = correctLegSwap(prevLm, lm);
+      prevLm = lm;
+      prevCenter = {
+        x: (reuse.crop.x0 + ((lm.l_hip.x + lm.r_hip.x) / 2) * reuse.crop.box) / W,
+        y: (reuse.crop.y0 + ((lm.l_hip.y + lm.r_hip.y) / 2) * reuse.crop.box) / H,
+      };
+      tracker.update(lm, reuse.crop);
+      detected++;
+      reused++;
+      const tActual = (typeof reuse.tActual === 'number' && isFinite(reuse.tActual))
+        ? Math.max(0, Math.min(duration - 0.001, reuse.tActual)) : t;
+      frames.push({ t, tActual, lm, crop: reuse.crop });
+      return;
+    }
     const tActual = (typeof actualTime === 'number' && isFinite(actualTime))
       ? Math.max(0, Math.min(duration - 0.001, actualTime)) : t;
     const crop = tracker.next();
-    ctx.drawImage(video, crop.x0, crop.y0, crop.box, crop.box, 0, 0, 512, 512);
+    ctx.drawImage(video, crop.x0, crop.y0, crop.box, crop.box, 0, 0, inputSize, inputSize);
     let lm = null;
+    inferred++;
     try {
       const res = landmarker.detectForVideo(canvas, tsBase + Math.round(i * stepSec * 1000));
       if (res && res.landmarks && res.landmarks.length) {
@@ -241,9 +383,9 @@ export async function processVideo(video, landmarker, opts) {
   };
   const report = async (i) => {
     if (!onProgress) return;
-    onProgress(i + 1, total, detected);
+    onProgress(i - firstIdx + 1, total, detected);
     const now = performance.now();
-    if (now - lastYield >= 100 || i === total - 1) {
+    if (now - lastYield >= 100 || i === lastIdx) {
       lastYield = now;
       await yieldPaint();
     }
@@ -255,14 +397,14 @@ export async function processVideo(video, landmarker, opts) {
   // requestVideoFrameCallback でサンプル時刻のフレームを取り込む。
   // 実測（VM）: シーク144ms/フレームが支配的だったため。
   // rVFCが使えない・止まる環境ではシーク方式にフォールバックする。
-  let nextIdx = 0;
+  let nextIdx = firstIdx;
   const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent || '')
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   const canSequential = typeof video.requestVideoFrameCallback === 'function'
     && opts.sequential !== false && !isIOS;
   if (canSequential) {
     try {
-      await seekTo(video, 0);
+      await seekTo(video, Math.min(duration - 0.001, firstIdx * stepSec));
       video.muted = true;
       video.playbackRate = 1;
       await new Promise((resolve, reject) => {
@@ -288,11 +430,14 @@ export async function processVideo(video, landmarker, opts) {
           // サンプル時刻に最も近い提示フレームで処理する
           // （名目時刻を過ぎてから拾うと常に遅い側に寄るため半ステップ手前から拾う）
           let processed = false;
-          while (nextIdx < total && mediaTime >= nextIdx * stepSec - stepSec / 2) {
+          while (nextIdx <= lastIdx && mediaTime >= nextIdx * stepSec - stepSec / 2) {
             if (!processed) {
               try { video.pause(); } catch (e) { /* ignore */ }
               processSample(nextIdx, mediaTime);
               processed = true;
+            } else if (reuseAt(nextIdx)) {
+              // 飛んだサンプルでも確認画面の骨格があればそれを使う
+              processSample(nextIdx, mediaTime);
             } else {
               // 再生が飛んで複数サンプルを跨いだ場合は直前の結果で埋める
               // （骨格の実時刻も直前と同じにして、画像と骨格を一致させる）
@@ -308,7 +453,7 @@ export async function processVideo(video, landmarker, opts) {
             await report(nextIdx);
             nextIdx++;
           }
-          if (nextIdx >= total) { finish(); return; }
+          if (nextIdx > lastIdx) { finish(); return; }
           if (processed) {
             try { await video.play(); } catch (e) { finish(e); return; }
           }
@@ -326,13 +471,22 @@ export async function processVideo(video, landmarker, opts) {
     }
     video.playbackRate = 1;
   }
-  for (let i = nextIdx; i < total; i++) {
+  for (let i = nextIdx; i <= lastIdx; i++) {
     if (isCancelled && isCancelled()) throw new Error('CANCELLED');
-    const presented = await seekPresentedFrame(video, Math.min(duration - 0.001, i * stepSec));
-    processSample(i, presented);
+    if (reuseAt(i)) {
+      // 再利用サンプルはシークも推定も省く
+      processSample(i, null);
+    } else {
+      const presented = await seekPresentedFrame(video, Math.min(duration - 0.001, i * stepSec));
+      processSample(i, presented);
+    }
     await report(i);
   }
-  return { frames, width: W, height: H, duration, detected };
+  return {
+    frames, width: W, height: H, duration, detected,
+    reused, inferred, inputSize,
+    startSec: firstIdx * stepSec, endSec: lastIdx * stepSec,
+  };
 }
 
 /* 品質確認の判定（純粋関数）。警告文の配列を返す（空なら問題なし）。 */

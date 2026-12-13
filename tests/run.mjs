@@ -4,14 +4,14 @@
 import { buildRows, directionFromHipFull, createCropTracker, searchCrops, firstDetectedIndex, correctLegSwap } from '../js/metrics.js';
 import { parseModeParam, analysisProgressPct, APP } from '../js/config.js';
 import { movingSegments, analyzeSprint, analyzeKick, holdJudgment, pairSyncLags, syncLagLine, estimateBallSpeed, kickGate, appendHistory, previousSameSide, historyDiff, chainAnalysis, lastStepStart, selectRepresentativeEvents, refineImpact, combineBallSpeed, classifyCameraAngle, estimateKickingFoot, impactSoftWording, subFrameImpact, interpAt, sgSmooth, sgDeriv, footSpeed } from '../js/analysis.js';
-import { detectBall, detectBallByMotion, isPlausibleBall, ballNearFoot, checkFrameTime } from '../js/ball.js';
+import { detectBall, detectBallByMotion, isPlausibleBall, ballNearFoot, checkFrameTime, lastStepTimeFromFootTrack } from '../js/ball.js';
 import { parseMp4Fps, snapFps, effectiveSampleFps, sampleFpsFor } from '../js/fps.js';
-import { armForwardPeakFrames } from '../js/analysis.js';
+import { armForwardPeakFrames, backswingIndex, enforceEventOrder } from '../js/analysis.js';
 import { drawSkeleton } from '../js/render.js';
 import { buildRealtimeTimeline, buildEventTimeline, classifyEventLines, pickMimeType, makeFilename, segmentRangesOf, timelineAt, prepareExportData } from '../js/video_export.js';
 import { fitRect, eventTableRows, chainChartSvg, sceneCropRect, drawKeyframe, fmtVal } from '../js/render.js';
 import { pdfFilename } from '../js/pdf.js';
-import { assessQuality, isBlackPixels } from '../js/pose.js';
+import { assessQuality, isBlackPixels, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio, normalizeInputSize, buildReuseMap, matchReuseFrame } from '../js/pose.js';
 import { buildNotionText } from '../js/notion_copy.js';
 
 let pass = 0, fail = 0;
@@ -1290,15 +1290,28 @@ console.log('[speed hold reason]');
     'far bottom ball rejected by foot gate');
   ok(ballNearFoot({ x: 0.42, y: 0.62, tMotion: 1.0 }, ft, 360 / 640),
     'ball near foot passes foot gate');
-  // 確認画面の初期フレーム: 接触時刻があればその直前
-  ok(Math.abs(checkFrameTime({ tContact: 2.0, tMotion: 2.1, duration: 4 }) - 1.92) < 1e-9,
-    'check frame just before contact');
-  ok(Math.abs(checkFrameTime({ tMotion: 2.1, duration: 4 }) - 1.95) < 1e-9,
-    'check frame before ball motion');
+  // 確認画面の初期フレーム: 最後の一歩の場面（インパクトの約0.4秒前）
+  ok(Math.abs(checkFrameTime({ tContact: 2.0, tMotion: 2.1, duration: 4 }) - 1.6) < 1e-9,
+    'check frame at last step from contact');
+  ok(Math.abs(checkFrameTime({ tMotion: 2.1, duration: 4 }) - 1.7) < 1e-9,
+    'check frame at last step from ball motion');
   // ボール検出失敗時は足軌道のインパクト候補から推定（候補は約1.0秒）
   const tFoot = checkFrameTime({ footTrack: ft, aspect: 360 / 640, duration: 2 });
-  ok(tFoot !== null && tFoot > 0.6 && tFoot < 1.1,
+  ok(tFoot !== null && tFoot > 0.3 && tFoot < 0.85,
     'check frame estimated from foot track', String(tFoot));
+  // 軸足の踏み込みが足軌道にある場合はその開始に合わせる
+  const ftStep = [];
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 15;
+    const lx = t < 2.0 ? 0.30 : t < 2.2 ? 0.30 + (t - 2.0) * 0.75 : 0.45;
+    ftStep.push({ t, left: { x: lx, y: 0.66 },
+      right: { x: t < 2.4 ? 0.32 : 0.32 + (t - 2.4) * 0.8, y: 0.63 } });
+  }
+  const tStep = lastStepTimeFromFootTrack(ftStep, 2.4, 'right');
+  ok(tStep !== null && tStep >= 1.9 && tStep <= 2.1,
+    'last step start from support foot movement', String(tStep));
+  ok(Math.abs(checkFrameTime({ tContact: 2.4, footTrack: ftStep, duration: 4 }) - tStep) < 1e-9,
+    'check frame uses support foot step');
   ok(checkFrameTime({ duration: 4 }) === null, 'check frame unknown stays null');
   ok(checkFrameTime({ tContact: 0.03, duration: 4 }) === 0,
     'check frame clamped at start');
@@ -1376,6 +1389,99 @@ console.log('[speed hold reason]');
   const ch = chainAnalysis(nanRows, { kick: 'r', backswing: 20, impact: 40 }, 30, 30, 1, 'side');
   ok(ch.valid === false && !ch.judgment.includes('綺麗'), 'chain no-data not judged clean', ch.judgment);
   ok(previousSameSide([null, {side:'r', a:1}], 'r').a === 1, 'history null entry tolerated');
+}
+
+{
+  // 高速化（テスト版）: インパクト推定の優先順位と解析範囲
+  ok(pickImpactEstimate({ tContact: 2.0, tMotion: 2.1, footImpactTime: 1.9 }) === 2.0,
+    'impact estimate prefers contact time');
+  ok(pickImpactEstimate({ tContact: null, tMotion: 2.1, footImpactTime: 1.9 }) === 2.1,
+    'impact estimate falls back to motion time');
+  ok(pickImpactEstimate({ footImpactTime: 1.9 }) === 1.9,
+    'impact estimate falls back to foot candidate');
+  ok(pickImpactEstimate({}) === null && pickImpactEstimate({ tContact: NaN }) === null,
+    'impact estimate null when none');
+  const r = kickAnalysisRange(3.0, 10, 1 / 30);
+  ok(r && Math.abs(r.startSec - 1.5) < 1e-9 && Math.abs(r.endSec - 3.8) < 1e-9,
+    'kick range is [est-1.5, est+0.8] on sample grid', JSON.stringify(r));
+  ok(r.total === 70 && r.totalFull === 300, 'kick range frame counts', JSON.stringify(r));
+  const r0 = kickAnalysisRange(0.5, 4, 1 / 30);
+  ok(r0.startSec === 0 && r0.firstIdx === 0, 'kick range clamped at start');
+  const rEnd = kickAnalysisRange(3.9, 4, 1 / 30);
+  ok(rEnd.lastIdx === rEnd.totalFull - 1, 'kick range clamped at end');
+  ok(kickAnalysisRange(null, 10, 1 / 30) === null
+    && kickAnalysisRange(3, 0, 1 / 30) === null
+    && kickAnalysisRange(3, 10, 0) === null, 'kick range null on bad input');
+  // 60fps格子でも範囲は約2.3秒
+  const r60 = kickAnalysisRange(3.0, 10, 1 / 60);
+  ok(r60.total >= 138 && r60.total <= 140, 'kick range at 60fps ~2.3s', String(r60.total));
+
+  // 入力サイズ適応
+  ok(inputSizeForHeightRatio(0.45) === 256, 'input 256 at heightRatio 0.45');
+  ok(inputSizeForHeightRatio(0.8) === 256, 'input 256 when person large');
+  ok(inputSizeForHeightRatio(0.44) === 512, 'input 512 when person smaller');
+  ok(inputSizeForHeightRatio(null) === 512 && inputSizeForHeightRatio(NaN) === 512,
+    'input 512 when heightRatio unknown');
+  ok(normalizeInputSize(256) === 256 && normalizeInputSize(undefined) === 512
+    && normalizeInputSize(99999) === 512, 'normalizeInputSize guards');
+
+  // 確認画面フレームの再利用索引
+  const lm = { l_hip: { x: 0.5, y: 0.5, vis: 1 } };
+  const checkFrames = [0, 0.1, 0.2, 0.3].map((t) => ({
+    t, tActual: t, lm, crop: { x0: 0, y0: 0, box: 500 },
+  }));
+  checkFrames.push({ t: 0.4, tActual: 0.4, lm: null, crop: { x0: 0, y0: 0, box: 500 } });
+  const map = buildReuseMap({ frames: checkFrames, width: 1920, height: 1080 }, 1920, 1080);
+  ok(map.size === 4, 'reuse map skips undetected frames', String(map.size));
+  ok(matchReuseFrame(map, 3 / 30) !== null, 'reuse matches 30fps grid coincidence');
+  ok(matchReuseFrame(map, 6 / 60) !== null, 'reuse matches 60fps grid coincidence');
+  ok(matchReuseFrame(map, 1 / 30) === null, 'reuse does not match off-grid sample');
+  ok(matchReuseFrame(map, 0.4) === null, 'reuse does not match undetected check frame');
+  ok(buildReuseMap({ frames: checkFrames, width: 1280, height: 720 }, 1920, 1080).size === 0,
+    'reuse map empty on dimension mismatch');
+  ok(buildReuseMap(null, 1920, 1080).size === 0, 'reuse map empty on null');
+
+  // クロップ追従: 再利用フレームのクロップ基準で更新できる
+  const tracker = createCropTracker(1920, 1080, { missLimit: 15 });
+  const fullLm = {};
+  for (const k of ['nose', 'l_ank', 'r_ank', 'l_foot', 'r_foot', 'l_hip', 'r_hip']) {
+    fullLm[k] = { x: 0.5, y: k === 'nose' ? 0.1 : 0.9, vis: 1 };
+  }
+  tracker.update(fullLm, { x0: 1000, y0: 100, box: 800 });
+  const nextCrop = tracker.next();
+  ok(Math.abs(nextCrop.x0 + nextCrop.box / 2 - 1400) <= 2,
+    'tracker seeded from reuse crop center', JSON.stringify(nextCrop));
+
+  // 場面検出: 助走の一歩（脚が後ろ）ではなくインパクト直前の
+  // バックスイング最大を選ぶ（子ども動画: 場面0.6/0.7/0.7/1.0秒）
+  {
+    const fps = 60, imp = 60; // インパクト1.0秒
+    const th = new Array(90).fill(0);
+    for (let i = 0; i < th.length; i++) {
+      const t = i / fps;
+      if (t < 0.7) th[i] = -50 + Math.abs(t - 0.7) * 120; // 助走で脚が後ろ(0.7sで-50)
+      else if (t < 0.9) th[i] = -50 + (t - 0.7) * 160;    // 前へ振れて0.9sで-18
+      else if (t < 0.95) th[i] = -18 - (t - 0.9) * 400;   // 振り戻し0.95sで-38
+      else th[i] = -38 + (t - 0.95) * 900;                // インパクトへ前振り
+    }
+    const back = backswingIndex(th, imp, fps);
+    ok(back / fps > 0.88 && back / fps < 1.0,
+      'backswing picks pre-impact swing-back, not approach stride',
+      String(back / fps));
+  }
+  // 場面の順序制約: 同時刻を厳密な順序+最小間隔に直す
+  {
+    const o = enforceEventOrder(36, 42, 42, 60, 60);
+    ok(o && o.step < o.contact && o.contact < o.backswing && o.backswing < o.impact,
+      'event order strictly increasing', JSON.stringify(o));
+    ok(o.contact - o.step >= 3 && o.impact - o.backswing >= 2,
+      'event order min gaps', JSON.stringify(o));
+    const okOrder = enforceEventOrder(30, 48, 54, 60, 60);
+    ok(okOrder.step === 30 && okOrder.contact === 48 && okOrder.backswing === 54,
+      'event order keeps valid detection');
+    ok(enforceEventOrder(0, 1, 1, 3, 60) === null,
+      'event order null when unrecoverable');
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

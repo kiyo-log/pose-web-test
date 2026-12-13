@@ -11,16 +11,16 @@
  * 設定項目は解析前の確認画面に集約し、自動判定の結果を
  * その場で直せるようにする。種目のデフォルトはキック。
  * ===================================================================== */
-import { APP, KICK, parseModeParam, analysisProgressPct } from './config.js?v=0.3.9';
-import { loadLandmarker, loadVideoFile, processVideo, captureFrame, yieldPaint, qualityCheck, assessQuality, isBlackFrame, waitPresentedFrame, scanGrayFrames, detectBallByServer, IS_LOCAL } from './pose.js?v=0.3.9';
-import { buildRows, directionFromHipFull, directionFromSegments, fullLandmarks } from './metrics.js?v=0.3.9';
-import { movingSegments, analyzeSprint, classifyCameraAngle, estimateKickingFoot, analyzeKick, appendHistory, previousSameSide } from './analysis.js?v=0.3.9';
-import { detectBall, detectBallByMotion, isPlausibleBall, BALL_CONF_OK, footTrackFromFrames, ballNearFoot, checkFrameTime } from './ball.js?v=0.3.9';
-import { renderSummary, renderNotes, renderEvents, rowsToCsv } from './render.js?v=0.3.9';
-import { detectFpsFromFile, snapFps, effectiveSampleFps, sampleFpsFor } from './fps.js?v=0.3.9';
-import { drawReportPages, canvasesToPdfBlob, pdfFilename } from './pdf.js?v=0.3.9';
-import { buildNotionText } from './notion_copy.js?v=0.3.9';
-import { prepareExportData, exportVideo, isExportSupported, buildRealtimeTimeline, buildEventTimeline, UNSUPPORTED_MSG } from './video_export.js?v=0.3.9';
+import { APP, KICK, parseModeParam, analysisProgressPct } from './config.js?v=0.3.10-test1';
+import { loadLandmarker, loadVideoFile, processVideo, captureFrame, yieldPaint, qualityCheck, assessQuality, isBlackFrame, waitPresentedFrame, scanGrayFrames, detectBallByServer, IS_LOCAL, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio } from './pose.js?v=0.3.10-test1';
+import { buildRows, directionFromHipFull, directionFromSegments, fullLandmarks } from './metrics.js?v=0.3.10-test1';
+import { movingSegments, analyzeSprint, classifyCameraAngle, estimateKickingFoot, analyzeKick, appendHistory, previousSameSide } from './analysis.js?v=0.3.10-test1';
+import { detectBall, detectBallByMotion, isPlausibleBall, BALL_CONF_OK, footTrackFromFrames, ballNearFoot, checkFrameTime, impactCandidates } from './ball.js?v=0.3.10-test1';
+import { renderSummary, renderNotes, renderEvents, rowsToCsv } from './render.js?v=0.3.10-test1';
+import { detectFpsFromFile, snapFps, effectiveSampleFps, sampleFpsFor } from './fps.js?v=0.3.10-test1';
+import { drawReportPages, canvasesToPdfBlob, pdfFilename } from './pdf.js?v=0.3.10-test1';
+import { buildNotionText } from './notion_copy.js?v=0.3.10-test1';
+import { prepareExportData, exportVideo, isExportSupported, buildRealtimeTimeline, buildEventTimeline, UNSUPPORTED_MSG } from './video_export.js?v=0.3.10-test1';
 
 const $ = (id) => document.getElementById(id);
 const video = $('src');
@@ -53,6 +53,7 @@ let checkPreparedKey = null; // 自動判定済みの「ファイル+種目」�
 let checkQualityKey = null;  // 撮影条件の警告を確認画面で表示済みのキー
 let autoDetecting = false;   // 自動判定中（タップ・スキップは途中で使える）
 let checkCancelled = false;  // 確認画面を確定/スキップして自動判定を打ち切った
+let checkPoseCache = null;   // 確認画面の粗い骨格（本解析で再利用。ファイル+種目キー付き）
 const generatedVideos = {}; // kind -> { blob, url, filename }
 
 function setStatus(msg, isErr = false) {
@@ -122,8 +123,8 @@ function setMode(m, updateUrl = true) {
   $('kick-settings').classList.toggle('hidden', m !== 'kick');
   syncCheckItems();
   document.title = m === 'kick'
-    ? 'Sprint & Kick Form Analyzer｜キックのフォーム分析'
-    : 'Sprint & Kick Form Analyzer｜スプリントのフォーム分析';
+    ? 'Sprint & Kick Form Analyzer（テスト版）｜キックのフォーム分析'
+    : 'Sprint & Kick Form Analyzer（テスト版）｜スプリントのフォーム分析';
   if (updateUrl) {
     const url = new URL(window.location.href);
     url.searchParams.set('mode', m);
@@ -222,6 +223,8 @@ async function onFile(file) {
   playbackFps = null;
   checkPreparedKey = null;
   checkQualityKey = null;
+  checkPoseCache = null;
+  checkFootTrack = null;
   // 確認画面の選択を初期状態に戻す（自動判定で上書きされる）
   document.querySelectorAll('input[name="side"]').forEach((r) => { r.checked = r.value === ''; });
   document.querySelectorAll('input[name="direction"]').forEach((r) => { r.checked = r.value === ''; });
@@ -543,11 +546,11 @@ async function prepareCheckInner() {
       await autoDetectPose(stillCurrent);
     }
     if (!stillCurrent()) return;
-    // 自動判定後の初期表示はインパクト直前（ボール静止・足が近い場面）。
+    // 自動判定後の初期表示は最後の一歩の場面（ボール検出の成否によらない）。
     // ボール検出に失敗した場合も足軌道から推定する。人間が判定中に
     // スライダーを触っていたら、その位置を尊重して動かさない。
     if (mode === 'kick' && !checkUserMovedFrame) {
-      await positionCheckFrameAtImpact();
+      await positionCheckFrameAtLastStep();
       if (!stillCurrent()) return;
     }
     checkPreparedKey = key;
@@ -706,6 +709,9 @@ async function autoDetectPose(stillCurrent, opts = {}) {
     const warnings = assessQuality({
       detectRate: frames.length ? detected / frames.length : 1, heightRatio,
     });
+    // 本解析で再利用する（同じファイル+種目のときだけ。寸法は
+    // processVideo 側でも照合する）
+    checkPoseCache = { key: checkKey(), width, height, frames, heightRatio };
     checkQualityKey = checkKey();
     const qEl = $('check-quality');
     if (warnings.length) {
@@ -820,8 +826,8 @@ function finalizeSide({ rows, width, height }) {
     }
 }
 
-/* 確認画面の表示フレームをインパクト直前へ合わせ、スライダー位置も同期する */
-async function positionCheckFrameAtImpact() {
+/* 確認画面の表示フレームを最後の一歩の場面へ合わせ、スライダー位置も同期する */
+async function positionCheckFrameAtLastStep() {
   const dur = (isFinite(ballVideo.duration) && ballVideo.duration > 0)
     ? ballVideo.duration : video.duration;
   if (!dur || !isFinite(dur)) return;
@@ -1311,17 +1317,54 @@ async function runAnalysis() {
     const captureFps0 = fpsChecked0 ? (parseInt(fpsChecked0.value, 10) || 30) : 30;
     // 素材fpsを上限60まで尊重（60fps素材は60/秒。スプリントも同じ）
     const sampleFps = sampleFpsFor(captureFps0, playbackFps);
-    const { frames, width, height, detected } = await processVideo(video, landmarker, {
-      stepSec: 1 / sampleFps,
-      // キックは短い映像で、インパクト時刻と速度の再現性が重要。
-      // 順方向再生サンプリングは実行ごとに拾うフレームが変わって
-      // 数値が大きくぶれるため、シーク方式に統一する（iOSと同経路）。
-      sequential: mode !== 'kick',
-      // 複数人が写る場合はボールに最も近い人物（キッカー）を追う
-      preferPoint: mode === 'kick' && ballPos ? { x: ballPos.x, y: ballPos.y } : null,
-      onProgress: setProgress,
-      isCancelled: () => cancelled,
-    });
+    // 高速化（テスト版）: 確認画面の骨格再利用・入力サイズ適応・
+    // キックの解析範囲の絞り込み。キャッシュは同じファイル+種目の
+    // ときだけ使う（寸法照合は processVideo 側でも行う）。
+    const poseCache = (checkPoseCache && checkPoseCache.key === checkKey())
+      ? checkPoseCache : null;
+    const heightRatio = poseCache ? poseCache.heightRatio
+      : (typeof quality.heightRatio === 'number' ? quality.heightRatio : null);
+    let range = null;
+    let impactEst = null;
+    if (mode === 'kick') {
+      const footCands = (poseCache && checkFootTrack && checkFootTrack.length)
+        ? impactCandidates(checkFootTrack,
+          (video.videoHeight || 9) / (video.videoWidth || 16)) : [];
+      impactEst = pickImpactEstimate({
+        tContact: ballContactTime, tMotion: ballMotionTime,
+        footImpactTime: footCands.length ? footCands[0].t : null,
+      });
+      range = kickAnalysisRange(impactEst, video.duration, 1 / sampleFps);
+    }
+    const poseT0 = performance.now();
+    const { frames, width, height, detected, reused, inferred, inputSize } =
+      await processVideo(video, landmarker, {
+        stepSec: 1 / sampleFps,
+        // キックは短い映像で、インパクト時刻と速度の再現性が重要。
+        // 順方向再生サンプリングは実行ごとに拾うフレームが変わって
+        // 数値が大きくぶれるため、シーク方式に統一する（iOSと同経路）。
+        sequential: mode !== 'kick',
+        // 複数人が写る場合はボールに最も近い人物（キッカー）を追う
+        preferPoint: mode === 'kick' && ballPos ? { x: ballPos.x, y: ballPos.y } : null,
+        startSec: range ? range.startSec : undefined,
+        endSec: range ? range.endSec : undefined,
+        reuseFrames: poseCache
+          ? { frames: poseCache.frames, width: poseCache.width, height: poseCache.height }
+          : null,
+        // インパクト前後（最後の一歩〜振り抜き初期）は再利用せず推定する
+        reuseExclude: impactEst !== null
+          ? { fromSec: impactEst - 0.6, toSec: impactEst + 0.12 } : null,
+        inputSize: inputSizeForHeightRatio(heightRatio),
+        onProgress: setProgress,
+        isCancelled: () => cancelled,
+      });
+    // テスト版の計測用（本番には入れない想定の診断情報）
+    window.__lastAnalysisStats = {
+      mode, sampleFps, frames: frames.length, detected, reused, inferred,
+      inputSize, heightRatio,
+      range: range ? { startSec: range.startSec, endSec: range.endSec, totalFull: range.totalFull } : null,
+      poseMs: Math.round(performance.now() - poseT0),
+    };
     showProgressStage('集計中…', analysisProgressPct('summarize', 0.2),
       '数値を集計しています…');
     await yieldPaint();
@@ -1463,7 +1506,8 @@ async function runAnalysis() {
     showProgressStage('完了', 100, '');
     await yieldPaint();
     hideProgress();
-    setStatus(`完了しました（${frames.length}フレーム中 ${detected} フレームで人物を検出）。`);
+    setStatus(`完了しました（${frames.length}フレーム中 ${detected} フレームで人物を検出`
+      + (reused ? `、うち${reused}フレームは確認画面の骨格を再利用` : '') + '）。');
     $('result-card').scrollIntoView({ behavior: 'smooth' });
     // イベント動画などを裏で自動生成（結果表示は止めない）
     autoGenerateVideos();

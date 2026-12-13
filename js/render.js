@@ -1,8 +1,8 @@
 /* =====================================================================
  * render.js — 結果描画（集計表・イベントカード・骨格再生・CSV）
  * ===================================================================== */
-import { COLORS, APP } from './config.js?v=0.3.9';
-import { fullLandmarks, firstDetectedIndex, interp, LM_NAMES, median, movingAvg } from './metrics.js?v=0.3.9';
+import { COLORS, APP } from './config.js?v=0.3.10-test1';
+import { fullLandmarks, firstDetectedIndex, interp, LM_NAMES, median, movingAvg } from './metrics.js?v=0.3.10-test1';
 
 const TOL = APP.judgeToleranceDeg;
 

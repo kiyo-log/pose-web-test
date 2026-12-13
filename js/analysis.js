@@ -12,11 +12,11 @@
  *               実時間に依存する量の換算に使う。
  *   通常撮影（30fps）では両者は一致し、Python版と同等になる。
  * ===================================================================== */
-import { SPRINT, KICK, APP } from './config.js?v=0.3.9';
+import { SPRINT, KICK, APP } from './config.js?v=0.3.10-test1';
 import {
   fnum, col, finiteVals, median, mean, percentile, smoothArr, medAt,
   strictPeaks, interp, movingAvg, gradient,
-} from './metrics.js?v=0.3.9';
+} from './metrics.js?v=0.3.10-test1';
 
 const TOL = APP.judgeToleranceDeg;
 const fmt0 = (v) => (v === null || v === undefined ? '—' : Math.round(v) + '°');
@@ -1067,6 +1067,55 @@ export function lastStepStart(rows, support, contact, fps) {
   return i;
 }
 
+/* バックスイング最大の位置（テスト版 2026-12-13 子ども動画の不具合修正）。
+ * 従来はインパクト前0.7秒の腿角度の最小値を取っていたため、助走の
+ * 一歩で脚が後ろにある場面をバックスイング最大と誤認し、軸足接地・
+ * 最後の一歩まで前にずれた（場面 0.6/0.7/0.7/1.0秒）。
+ * インパクトに最も近い「腿が後ろで止まって前へ振れ始める」局所最小を
+ * 選ぶ。候補が無ければ従来どおり窓内の最小値。 */
+export function backswingIndex(th, imp, fps, relax = 0) {
+  const D = KICK.detect;
+  const lo = Math.max(0, imp - Math.round(fps * D.backswingWindowSec));
+  const hi = Math.max(lo + 1, imp - Math.round(fps * D.backswingEndSec));
+  const thS = smoothArr(th, Math.max(1, Math.round(fps * 0.025)));
+  const riseNeed = relax ? 12 : 25;
+  const minBefore = Math.max(2, Math.round(fps * 0.05)); // インパクトの50ms以上前
+  const w = Math.max(1, Math.round(fps * 0.06)); // 局所最小の近傍幅
+  let best = null;
+  for (let i = lo; i < hi && i <= imp - minBefore; i++) {
+    if (!isFinite(thS[i])) continue;
+    // 近傍で最小（ノイズの小さな凹みを拾わない）
+    let isMin = true;
+    for (let j = Math.max(lo, i - w); j <= Math.min(hi - 1, i + w); j++) {
+      if (isFinite(thS[j]) && thS[j] < thS[i] - 1e-9) { isMin = false; break; }
+    }
+    if (!isMin) continue;
+    // そこからインパクトまでに腿が十分前へ振れていること
+    if (isFinite(th[imp]) && th[imp] - thS[i] < riseNeed) continue;
+    best = i; // 条件を満たす中で最も遅い（インパクトに近い）もの
+  }
+  if (best !== null) return best;
+  let back = lo, backV = Infinity;
+  for (let i = lo; i < hi; i++) {
+    if (isFinite(th[i]) && th[i] < backV) { backV = th[i]; back = i; }
+  }
+  return back;
+}
+
+/* 場面の順序制約: 最後の一歩 < 軸足接地 < バックスイング最大 <
+ * インパクトを、最小間隔つきで厳密に守る（同時刻の場面を出さない）。
+ * 検出値が重なった場合は前の場面を少し戻して順序を回復する。
+ * 回復できない（範囲外）場合は null。 */
+export function enforceEventOrder(step, contact, backswing, impact, fps) {
+  const minStepGap = Math.max(2, Math.round(fps * 0.05));
+  const minBackGap = Math.max(2, Math.round(fps * 0.04));
+  let back = Math.min(backswing, impact - minBackGap);
+  let con = Math.min(contact, back - 1);
+  let st = Math.min(step, con - minStepGap);
+  if (st < 0 || con < 1 || back < 2) return null;
+  return { step: st, contact: con, backswing: back, impact };
+}
+
 function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction = 1, angle = 'side', ballInfo = null, relax = 0) {
   const D = KICK.detect;
   const speeds = {
@@ -1087,12 +1136,6 @@ function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction
     both.forEach((v, i) => { if (isFinite(v) && v > bv) { bv = v; bi = i; } });
     if (bi >= 0 && bv >= D.footSpeedMin * 0.6) cands = [bi];
   }
-  const impacts = [];
-  for (const i of cands) {
-    if (impacts.length && i - impacts[impacts.length - 1] < fpsSample * D.impactMergeSec) {
-      if (both[i] > both[impacts[impacts.length - 1]]) impacts[impacts.length - 1] = i;
-    } else impacts.push(i);
-  }
   // ボール動き出し時刻（逆算検出）から、インパクト表示フレーム =
   // 「ボールが動く前の最後のフレーム」のサンプル位置を求める
   // （2026-12-12 ユーザー決定。動き出しフレーム自体はボールが
@@ -1110,14 +1153,43 @@ function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction
       if (ballInfo.motionTime - t <= 0.35) cueIdx = lastBefore;
     }
   }
-  // 動き出しに近いインパクト候補があれば、それだけを対象にする
-  let impactList = impacts;
+  // 動き出しに近いインパクト候補があれば、それだけを対象にする。
+  // 統合より前に絞る（助走中の速いピークに統合されて、本当の
+  // インパクト候補が消えるのを防ぐ。2026-12-13 子ども動画）。
+  let candList = cands;
   if (cueIdx !== null) {
-    const near = impacts.filter((i) => Math.abs(i - cueIdx) <= fpsSample * 0.35);
-    if (near.length) impactList = near;
+    const near = cands.filter((i) => Math.abs(i - cueIdx) <= fpsSample * 0.35);
+    if (near.length) candList = near;
   }
+  const impacts = [];
+  for (const i of candList) {
+    if (impacts.length && i - impacts[impacts.length - 1] < fpsSample * D.impactMergeSec) {
+      if (both[i] > both[impacts[impacts.length - 1]]) impacts[impacts.length - 1] = i;
+    } else impacts.push(i);
+  }
+  const impactList = impacts;
   const trials = [];
   for (const imp of impactList) {
+    // ボール位置が分かっている場合、インパクト候補はつま先がボールに
+    // 近づく場面でなければならない。軸足の踏み込み（ボールから遠い
+    // 足の速度ピーク）をインパクトと誤認しないための条件
+    // （2026-12-13 子ども動画の不具合）。
+    if (relax < 2 && ballInfo && ballInfo.ball && ballInfo.videoW && ballInfo.videoH) {
+      const bx = ballInfo.ball.x * ballInfo.videoW;
+      const by = ballInfo.ball.y * ballInfo.videoH;
+      const legPx = median(col(rows, 'leg_full_px')) || 0;
+      let bestD = Infinity;
+      for (const side of ['left', 'right']) {
+        const fx = col(rows, side + '_toe_full_x');
+        const fy = col(rows, side + '_toe_full_y');
+        for (let i = Math.max(0, imp - 2); i <= Math.min(rows.length - 1, imp + 2); i++) {
+          if (isFinite(fx[i]) && isFinite(fy[i])) {
+            bestD = Math.min(bestD, Math.hypot(fx[i] - bx, fy[i] - by));
+          }
+        }
+      }
+      if (legPx > 0 && isFinite(bestD) && bestD > legPx * (relax ? 1.4 : 1.1)) continue;
+    }
     // 蹴り足は「インパクト付近でボールに最も近い足」で決める。
     // 速度だけで決めると軸足の踏み込みを蹴り足と誤認することがある。
     let kick = sideOverride;
@@ -1156,17 +1228,14 @@ function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction
     const hi = Math.max(lo + 1, imp - Math.round(fpsSample * D.backswingEndSec));
     const seg = th.slice(lo, hi);
     if (finiteVals(seg).length < 3) continue;
-    let back = lo,
-      backV = Infinity;
-    seg.forEach((v, q) => {
-      if (isFinite(v) && v < backV) {
-        backV = v;
-        back = lo + q;
-      }
-    });
-    const contact = supportContact(rows, support, back, fpsSample);
-    const step = lastStepStart(rows, support, contact, fpsSample);
-    if (!(step <= contact && contact <= back && back < imp)) continue;
+    // バックスイングは助走の一歩ではなく、インパクト直前の振り戻し
+    const back0 = backswingIndex(th, imp, fpsSample, relax);
+    const contact0 = supportContact(rows, support, back0, fpsSample);
+    const step0 = lastStepStart(rows, support, contact0, fpsSample);
+    // 順序制約: 最後の一歩 < 軸足接地 < バックスイング最大 < インパクト
+    const ordered = enforceEventOrder(step0, contact0, back0, imp, fpsSample);
+    if (!ordered) continue;
+    const { step, contact, backswing: back } = ordered;
     // 軸足の踏み込み（助走の一歩）をインパクトと誤認しないための条件
     // （2026-12-12 実映像で発覚）:
     // - バックスイング最大からインパクトまで最低2サンプルある
@@ -1193,6 +1262,14 @@ function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction
       ballInfo ? ballInfo.videoW : null,
       ballInfo ? ballInfo.videoH : null,
       ballInfo ? ballInfo.contactTime : null);
+    // 補間インパクト時刻もバックスイング最大より後にする（順序制約）
+    let impactTimeS = sub.timeS;
+    const backT = rows[back] && typeof rows[back].time_s === 'number'
+      ? rows[back].time_s : null;
+    if (backT !== null && typeof impactTimeS === 'number'
+      && impactTimeS <= backT) {
+      impactTimeS = backT + 1 / fpsSample;
+    }
     trials.push({
       kick,
       support,
@@ -1201,7 +1278,7 @@ function findKickTrials(rows, fpsSample, fpsReal, sideOverride = null, direction
       backswing: back,
       impact,
       impactFloat: sub.indexFloat,
-      impactTimeS: sub.timeS,
+      impactTimeS,
       impactMethod: sub.method,
       // 足の速さは蹴り足だけを見る（両足の最大だと軸足の踏み込みを
       // 拾う）。インパクト直前〜直後のピークを取る。
@@ -1796,6 +1873,18 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
       trials = findKickTrials(rows, fpsSample, fpsReal, opts.sideOverride || null, direction, angle, ballInfo, 2);
     }
   }
+  // 近い時刻の試行は最も速いものだけ残す（候補統合を短くした分、
+  // 振り抜き後の脚の振り等が別試行として残るのを防ぐ。
+  // 1秒以内に2回蹴ることは通常ない）。
+  if (trials.length > 1) {
+    const byPeak = trials.slice().sort((a, b) => b.footSpeedPeak - a.footSpeedPeak);
+    const kept = [];
+    for (const t of byPeak) {
+      if (kept.some((k) => Math.abs(k.impact - t.impact) < fpsSample * 1.0)) continue;
+      kept.push(t);
+    }
+    trials = kept.sort((a, b) => a.impact - b.impact);
+  }
   // 助走中の脚の振りをキックと誤認しないよう、最も速いピークの6割未満の候補は除く
   if (trials.length > 1) {
     const maxPeak = Math.max(...trials.map((t) => t.footSpeedPeak));
@@ -1865,6 +1954,7 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     for (const [kind, idx, label, hl, focus] of spec) {
       const evLines = kickEventLines(kind, t, tm, angle);
       events.push({
+        kind,
         index: idx,
         label,
         lines: evLines.lines,
@@ -1880,6 +1970,13 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     }
   }
   events.sort((a, b) => a.index - b.index);
+  // 複数試行で同じ場面・同じフレームが重なったら1つだけ残す
+  const seenEv = new Set();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const k = events[i].kind + ':' + events[i].index;
+    if (seenEv.has(k)) events.splice(i, 1);
+    else seenEv.add(k);
+  }
 
   const med = (vals) => {
     const v = median(vals);

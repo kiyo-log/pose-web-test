@@ -619,10 +619,52 @@ export function ballNearFoot(ball, footTrack, aspect) {
   return best <= 0.12; // 触れている距離
 }
 
-/* 解析前の確認画面で最初に見せる時刻（インパクト直前）。
- * ボールがまだ静止していて蹴り足が近い場面が、ボール位置の
- * 確認・タップ指定に一番使いやすい。優先順位:
- * 接触時刻(tContact) → 動き出し(tMotion) → 足軌道のインパクト候補。
+/* 最後の一歩（軸足の踏み込み）の開始時刻を足軌道から推定する。
+ * 軸足は最後の一歩でボール側へ大きく移動して接地する。インパクト前
+ * 0.7秒以内で軸足の水平移動が最も大きい区間を探し、その開始を
+ * 最後の一歩の場面とする。蹴り足が不明な場合はインパクト付近で
+ * 速く動いている足を蹴り足とみなす。推定できなければ null。 */
+export function lastStepTimeFromFootTrack(footTrack, tImpact, kickSide = null) {
+  if (!footTrack || footTrack.length < 5
+    || typeof tImpact !== 'number' || !isFinite(tImpact)) return null;
+  const pts = footTrack.filter((p) => p && typeof p.t === 'number')
+    .slice().sort((a, b) => a.t - b.t);
+  let side = kickSide;
+  if (side !== 'left' && side !== 'right') {
+    // インパクト直前で移動量の大きい足を蹴り足とする
+    let bestMove = -1;
+    for (const s of ['left', 'right']) {
+      const seg = pts.filter((p) => p[s] && p.t >= tImpact - 0.35 && p.t <= tImpact + 0.05);
+      if (seg.length < 2) continue;
+      const move = Math.hypot(seg[seg.length - 1][s].x - seg[0][s].x,
+        seg[seg.length - 1][s].y - seg[0][s].y);
+      if (move > bestMove) { bestMove = move; side = s; }
+    }
+    if (!side) return null;
+  }
+  const support = side === 'left' ? 'right' : 'left';
+  const seg = pts.filter((p) => p[support]
+    && p.t >= tImpact - 0.7 && p.t <= tImpact - 0.03);
+  if (seg.length < 3) return null;
+  let best = null;
+  for (let i = 1; i < seg.length; i++) {
+    const dt = seg[i].t - seg[i - 1].t;
+    if (dt <= 0 || dt > 0.3) continue;
+    const dx = Math.abs(seg[i][support].x - seg[i - 1][support].x);
+    // 移動量そのもの（速さではない）: 踏み込みの大きな一歩を拾う
+    if (!best || dx > best.dx) best = { dx, t: seg[i - 1].t };
+  }
+  if (!best || best.dx < 0.015) return null; // 軸足がほぼ動いていない
+  // 妥当範囲（インパクトの0.2〜0.6秒前）に収める
+  return Math.max(tImpact - 0.6, Math.min(tImpact - 0.2, best.t));
+}
+
+/* 解析前の確認画面で最初に見せる時刻（最後の一歩の場面）。
+ * ボール検出の成否によらず、ボールが静止していて選手が踏み込む
+ * 場面を見せる（2026-12-13 ユーザー決定）。インパクト推定の
+ * 優先順位: 接触時刻(tContact) → 動き出し(tMotion) →
+ * 足軌道のインパクト候補。そこから最後の一歩を逆算し、足軌道で
+ * 推定できない場合はインパクトの0.4秒前とする。
  * どれも無ければ null（呼び出し側は現状の表示を維持する）。 */
 export function checkFrameTime({ tContact, tMotion, footTrack, aspect, duration } = {}) {
   const dur = (typeof duration === 'number' && isFinite(duration) && duration > 0)
@@ -632,14 +674,23 @@ export function checkFrameTime({ tContact, tMotion, footTrack, aspect, duration 
     const hi = dur ? Math.max(0, dur - 0.05) : t;
     return Math.max(0, Math.min(hi, t));
   };
-  // 接触の少し前: ボールは静止、足はボールに近づいている
-  if (typeof tContact === 'number' && isFinite(tContact)) return clamp(tContact - 0.08);
-  if (typeof tMotion === 'number' && isFinite(tMotion)) return clamp(tMotion - 0.15);
+  let tImpact = null;
+  let kickSide = null;
+  if (typeof tContact === 'number' && isFinite(tContact)) tImpact = tContact;
+  else if (typeof tMotion === 'number' && isFinite(tMotion)) tImpact = tMotion;
   if (footTrack && footTrack.length) {
     const cands = impactCandidates(footTrack, aspect || 9 / 16);
-    if (cands.length) return clamp(cands[0].t - 0.1);
+    if (cands.length) {
+      // 接触・動き出しに近い候補があれば蹴り足の判定に使う
+      const near = tImpact === null ? cands[0]
+        : cands.find((c) => Math.abs(c.t - tImpact) <= 0.35) || null;
+      if (near) kickSide = near.side;
+      if (tImpact === null) tImpact = cands[0].t;
+    }
   }
-  return null;
+  if (tImpact === null) return null;
+  const tStep = lastStepTimeFromFootTrack(footTrack, tImpact, kickSide);
+  return clamp(tStep !== null ? tStep : tImpact - 0.4);
 }
 
 export function detectBallByMotion(grayFrames, opts = {}) {

@@ -334,7 +334,9 @@ export function createCropTracker(W, H, opts = {}) {
       }
       return current;
     },
-    update(lm) {
+    // cropOverride: lm が別のクロップ基準のとき（確認画面の骨格の
+    // 再利用）に、そのクロップで元動画座標へ換算する
+    update(lm, cropOverride) {
       if (!lm) {
         misses++;
         if (mode === 'track' && misses >= missLimit) {
@@ -344,16 +346,17 @@ export function createCropTracker(W, H, opts = {}) {
         }
         return;
       }
+      const crop = (cropOverride && cropOverride.box > 0) ? cropOverride : current;
       misses = 0;
       const hipFull = [
-        current.x0 + ((lm.l_hip.x + lm.r_hip.x) / 2) * current.box,
-        current.y0 + ((lm.l_hip.y + lm.r_hip.y) / 2) * current.box,
+        crop.x0 + ((lm.l_hip.x + lm.r_hip.x) / 2) * crop.box,
+        crop.y0 + ((lm.l_hip.y + lm.r_hip.y) / 2) * crop.box,
       ];
       if (mode === 'search') {
         // 初検出: その場で追従に切り替える
         center = hipFull;
         const ys = ['nose', 'l_ank', 'r_ank', 'l_foot', 'r_foot'].map((k) => lm[k].y);
-        const ph = (Math.max(...ys) - Math.min(...ys)) * current.box;
+        const ph = (Math.max(...ys) - Math.min(...ys)) * crop.box;
         box = ph > 0
           ? Math.max(minWH * 0.30, Math.min(minWH * 0.90, ph * 1.55))
           : Math.round(minWH * 0.55);
@@ -362,7 +365,7 @@ export function createCropTracker(W, H, opts = {}) {
       }
       center = [0.5 * center[0] + 0.5 * hipFull[0], 0.5 * center[1] + 0.5 * hipFull[1]];
       const ys = ['nose', 'l_ank', 'r_ank', 'l_foot', 'r_foot'].map((k) => lm[k].y);
-      const ph = (Math.max(...ys) - Math.min(...ys)) * current.box;
+      const ph = (Math.max(...ys) - Math.min(...ys)) * crop.box;
       if (ph > 0) {
         const target = Math.max(minWH * 0.30, Math.min(minWH * 0.90, ph * 1.55));
         box = Math.round(box * 0.85 + target * 0.15);
