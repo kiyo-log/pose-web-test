@@ -10,14 +10,14 @@
  * （GitHub Pages 等）でもそのまま動く。
  * MediaPipe は Apache License 2.0（帰属は README に記載）。
  * ===================================================================== */
-import { LM_IDX, LM_NAMES, createCropTracker, correctLegSwap } from './metrics.js?v=0.3.10-test1';
-import { APP } from './config.js?v=0.3.10-test1';
+import { LM_IDX, LM_NAMES, createCropTracker, correctLegSwap } from './metrics.js?v=0.3.11-test1';
+import { APP } from './config.js?v=0.3.11-test1';
 
 /* detectForVideo のタイムスタンプは単調増加が必要。品質確認→本解析、
  * 再解析でも巻き戻らないよう、呼び出しごとに進める。 */
 let tsCursor = 0;
 
-const TASKS_VISION_URL = new URL('../vendor/vision_bundle.mjs?v=0.3.10-test1', import.meta.url).href;
+const TASKS_VISION_URL = new URL('../vendor/vision_bundle.mjs?v=0.3.11-test1', import.meta.url).href;
 const WASM_URL = new URL('../vendor/wasm', import.meta.url).href;
 const MODEL_URL = new URL('../vendor/pose_landmarker_full.task', import.meta.url).href;
 
@@ -106,6 +106,7 @@ export function seekPresentedFrame(video, t, timeoutMs = 700) {
   return new Promise((resolve) => {
     let done = false;
     let presented = null;
+    let retried = false;
     const finish = () => {
       if (done) return;
       done = true;
@@ -116,8 +117,8 @@ export function seekPresentedFrame(video, t, timeoutMs = 700) {
         if (done) return;
         const mt = meta && typeof meta.mediaTime === 'number' ? meta.mediaTime : null;
         // シーク前のフレームが先に来たら、目標に近い提示をもう1回待つ
-        if (mt !== null && Math.abs(mt - t) > 0.2 && presented === null) {
-          presented = mt;
+        if (mt !== null && Math.abs(mt - t) > 0.06 && !retried) {
+          retried = true;
           video.requestVideoFrameCallback(cb);
           return;
         }
@@ -146,7 +147,7 @@ export function loadVideoFile(video, file) {
   });
 }
 
-/* ---------- 高速化（テスト版 v0.3.10-test1）: 純粋ヘルパー ----------
+/* ---------- 高速化（テスト版 v0.3.11-test1）: 純粋ヘルパー ----------
  * 1) キックの本解析範囲をインパクト推定の前後に絞る
  * 2) 確認画面の粗い骨格（10fps）を本解析で再利用する
  * 3) 人物が大きいときは姿勢推定の入力を256pxに落とす
@@ -477,8 +478,9 @@ export async function processVideo(video, landmarker, opts) {
       // 再利用サンプルはシークも推定も省く
       processSample(i, null);
     } else {
-      const presented = await seekPresentedFrame(video, Math.min(duration - 0.001, i * stepSec));
-      processSample(i, presented);
+      const request = Math.min(duration - .001, i * stepSec + (opts.seekOffset || 0));
+      const presented = await seekPresentedFrame(video, request);
+      processSample(i, presented === request ? i * stepSec : presented);
     }
     await report(i);
   }
@@ -759,10 +761,10 @@ export async function scanGrayFrames(video, opts = {}) {
           if (opts.isCancelled && opts.isCancelled()) { finish(new Error('CANCELLED')); return; }
           const mediaTime = meta && typeof meta.mediaTime === 'number'
             ? meta.mediaTime : video.currentTime;
-          if (mediaTime >= nextT - stepSec / 2) {
+          if (mediaTime >= nextT - 0.001 && (!frames.length || mediaTime > frames.at(-1).t + 0.001)) {
             dbg('frame ' + mediaTime.toFixed(2) + ' n=' + frames.length);
             grab(mediaTime);
-            nextT = mediaTime + stepSec;
+            nextT = (Math.floor((mediaTime + .001) / stepSec) + 1) * stepSec;
             if (opts.onProgress) opts.onProgress(frames.length, total);
           }
           if (mediaTime >= duration - stepSec) { finish(); return; }
@@ -786,11 +788,12 @@ export async function scanGrayFrames(video, opts = {}) {
     }
   }
   dbg('seek-fallback n=' + frames.length);
+  frames.length = 0;
   // フォールバック: シーク方式
   for (let i = 0; i < total; i++) {
     if (opts.isCancelled && opts.isCancelled()) throw new Error('CANCELLED');
     const presented = await seekPresentedFrame(
-      video, Math.min(duration - 0.001, i * stepSec), 400);
+      video, Math.min(duration - 0.001, i * stepSec + (opts.seekOffset || 0)), 400);
     // 提示直後に取り込む（待つと次のフレームに進んで時刻とずれる）。
     // 同じ提示時刻の重複は差分追跡を壊すので捨てる。
     if (!frames.length || presented > frames[frames.length - 1].t + 0.01) {
@@ -806,3 +809,57 @@ export async function scanGrayFrames(video, opts = {}) {
 /* Web版にはサーバーがないため常に null（ローカル版で実装） */
 export const IS_LOCAL = false;
 export async function detectBallByServer() { return null; }
+
+export function kickSeekOffset(fps) {
+  return .32 / Math.min(240, Math.max(15, fps || 30));
+}
+
+// A dedicated decoder prevents the confirmation slider from changing the scan.
+export async function scanKickVideo(url, opts, detect, refine) {
+  const v = document.createElement('video');
+  v.preload = 'auto';
+  v.muted = true;
+  v.playsInline = true;
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('META_TIMEOUT')), 4000);
+      v.onloadedmetadata = () => { clearTimeout(timer); resolve(); };
+      v.onerror = () => { clearTimeout(timer); reject(new Error('VIDEO')); };
+      v.src = url;
+    });
+    const check = () => { if (opts.isCancelled()) throw new Error('CANCELLED'); };
+    check();
+    // For short clips, sample a fixed grid even when the display drops frames.
+    // Seek inside the presentation interval to avoid float rounding into the
+    // preceding frame. Keep the decoder timestamp for all measurements.
+    const seekOffset = kickSeekOffset(opts.fps);
+    const frames = await scanGrayFrames(v, {...opts, seekOffset, sequential:v.duration > 15});
+    check();
+    const candidate = detect(frames);
+    if (!candidate) return null;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const read = async (t, crop) => {
+      check();
+      if (t >= v.duration) return null;
+      const request = Math.min(v.duration - .001, t + seekOffset);
+      const presented = await seekPresentedFrame(v, request, 450);
+      const time = presented === request ? t : presented;
+      check();
+      const { x, y, size, out } = crop;
+      if (canvas.width !== out) canvas.width = canvas.height = out;
+      ctx.drawImage(v, x, y, size, size, 0, 0, out, out);
+      const rgba = ctx.getImageData(0, 0, out, out).data;
+      const gray = new Uint8Array(out*out);
+      for (let i=0; i<gray.length; i++) {
+        gray[i] = (77*rgba[4*i] + 150*rgba[4*i+1] + 29*rgba[4*i+2]) >> 8;
+      }
+      return { t:time, gray, w:out, h:out };
+    };
+    return await refine(candidate, v.videoWidth, v.videoHeight, opts.fps, read);
+  } finally {
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  }
+}

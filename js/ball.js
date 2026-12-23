@@ -1,3 +1,4 @@
+import { stationaryBall } from './stationary.js?v=0.3.11-test1';
 /* =====================================================================
  * ball.js — 静止ボールの自動検出（軽量・ブラウザ内完結）
  *
@@ -301,6 +302,7 @@ export function footTrackFromFrames(frames, width, height) {
       return {
         x: (fr.crop.x0 + p.x * fr.crop.box) / width,
         y: (fr.crop.y0 + p.y * fr.crop.box) / height,
+        vis: p.vis ?? 1,
       };
     };
     const left = pt('l_foot'), right = pt('r_foot');
@@ -580,10 +582,10 @@ function buildBallResult(grayFrames, best, opts, personMasked, source) {
     const vv = vx2 * vx2 + vy2 * vy2;
     if (vv > 0) {
       const tBack = ((x - fitX.intercept) * vx2 + (y * aspect - fitY.intercept) * vy2) / vv;
-      const frameDt = Math.max(0.001, tMotion - tImpactFrame);
+
       if (isFinite(tBack)) {
-        tContact = Math.max(tImpactFrame - frameDt * 0.5,
-          Math.min(tMotion + frameDt * 0.5, tBack));
+        tContact = Math.max(tImpactFrame,
+          Math.min(tMotion, tBack));
       }
     }
   }
@@ -607,6 +609,14 @@ function buildBallResult(grayFrames, best, opts, personMasked, source) {
 export function ballNearFoot(ball, footTrack, aspect) {
   if (!ball || !footTrack || !footTrack.length) return false;
   const t0 = typeof ball.tMotion === 'number' ? ball.tMotion : ball.t;
+  if (ball.verified) {
+    const mid = (ball.tImpactFrame + ball.tMotion) / 2;
+    return footTrack.some(p => {
+      const f = p[ball.footAnchor?.side];
+      return f && (f.vis ?? 1) >= .15 && Math.abs(p.t - mid) <= .092 &&
+        Math.hypot(f.x - ball.x, (f.y - ball.y)*aspect) <= ball.r * 2.45;
+    });
+  }
   let best = Infinity;
   for (const p of footTrack) {
     if (typeof t0 === 'number' && (p.t - t0 < -0.25 || p.t - t0 > 0.05)) continue;
@@ -694,7 +704,12 @@ export function checkFrameTime({ tContact, tMotion, footTrack, aspect, duration 
 }
 
 export function detectBallByMotion(grayFrames, opts = {}) {
+  
   if (!grayFrames || grayFrames.length < 6) return null;
+  // Web の自動確定には必ず同じ足の接近と静止・離脱の証拠が必要。
+  if (opts.requireContact || opts.footTrack) {
+    return stationaryBall(grayFrames, opts.footTrack, motionComponents, opts.trace);
+  }
   const w = grayFrames[0].w, h = grayFrames[0].h;
   if (!w || !h) return null;
   const aspect = h / w;

@@ -12,11 +12,11 @@
  *               実時間に依存する量の換算に使う。
  *   通常撮影（30fps）では両者は一致し、Python版と同等になる。
  * ===================================================================== */
-import { SPRINT, KICK, APP } from './config.js?v=0.3.10-test1';
+import { SPRINT, KICK, APP } from './config.js?v=0.3.11-test1';
 import {
   fnum, col, finiteVals, median, mean, percentile, smoothArr, medAt,
   strictPeaks, interp, movingAvg, gradient,
-} from './metrics.js?v=0.3.10-test1';
+} from './metrics.js?v=0.3.11-test1';
 
 const TOL = APP.judgeToleranceDeg;
 const fmt0 = (v) => (v === null || v === undefined ? '—' : Math.round(v) + '°');
@@ -600,13 +600,16 @@ export function analyzeSprint(rows, segments, direction, fpsSample, fpsReal) {
   allC = mergedC;
   let cadence = null, ratio = null;
   if (allC.length >= 3) {
-    const iv = [];
-    for (let q = 0; q + 1 < allC.length; q++) iv.push(allC[q + 1][0] - allC[q][0]);
-    cadence = Math.round(60 * fpsReal / median(iv) * 10) / 10;
-    const ivLR = [], ivRL = [];
+    const iv = [], ivLR = [], ivRL = [];
     for (let q = 0; q + 1 < allC.length; q++) {
-      (allC[q][1] === 'left' ? ivLR : ivRL).push(allC[q + 1][0] - allC[q][0]);
+      const [a, first] = allC[q], [b, second] = allC[q + 1];
+      if (first === second || !segments.some(([start,end]) => start <= a && b < end)) continue;
+      const dt = (rows[b].time_actual_s ?? b / fpsSample) - (rows[a].time_actual_s ?? a / fpsSample);
+      if (!(dt > 0)) continue;
+      iv.push(dt);
+      (first === 'left' ? ivLR : ivRL).push(dt);
     }
+    if (iv.length >= 2) cadence = Math.round(60 * fpsReal / fpsSample / median(iv) * 10) / 10;
     if (ivLR.length && ivRL.length) ratio = Math.round(median(ivLR) / median(ivRL) * 100) / 100;
   }
   const trunk = avg(segVals('trunk_lean_deg'));
@@ -832,7 +835,7 @@ export function footSpeed(rows, side, fpsReal, direction = 1, forwardOnly = fals
       const nominal = k / fpsSample;
       let dt = (isFinite(tAct[i]) && isFinite(tAct[j])) ? tAct[i] - tAct[j] : nominal;
       if (dt < 0.25 * nominal) continue; // 重複フレームは欠測扱い
-      dt = Math.max(0.85 * nominal, Math.min(1.6 * nominal, dt));
+      if (dt > 2.1 * nominal) continue;
       // 真横では前方成分を主信号にする（バックスイングの後方への速さをインパクトと誤認しないため）
       sp[i] = (forwardOnly ? Math.hypot(Math.max(0, vx), 0.5 * vy) : Math.hypot(vx, vy))
         * fpsReal / (leg[i] * dt * fpsSample);
@@ -954,17 +957,12 @@ export function subFrameImpact(rows, kick, imp, fpsSample, ball, videoW, videoH,
     for (let i = Math.max(0, imp - 2); i <= Math.min(rows.length - 1, imp + 2); i++) {
       if (isFinite(fx[i]) && isFinite(fy[i])) { ts.push(i - imp); xs.push(fx[i]); ys.push(fy[i]); }
     }
-    if (ts.length >= 3) {
+    if (ball && videoW && videoH && ts.length >= 3) {
       const qx = quadFit(ts, xs), qy = quadFit(ts, ys);
       if (qx && qy) {
         const pos = (t) => [qx.a * t * t + qx.b * t + qx.c, qy.a * t * t + qy.b * t + qy.c];
-        let objective;
-        if (ball && videoW && videoH) {
-          const bx = ball.x * videoW, by = ball.y * videoH;
-          objective = (t) => { const [x, y] = pos(t); return Math.hypot(x - bx, y - by); };
-        } else {
-          objective = (t) => -Math.hypot(2 * qx.a * t + qx.b, 2 * qy.a * t + qy.b);
-        }
+        const bx = ball.x * videoW, by = ball.y * videoH;
+        const objective = t => { const [x,y] = pos(t); return Math.hypot(x-bx,y-by); };
         // [-1.5, 1.5] を細かく走査して最小点（黄金分割の前段として十分）
         let bestT = 0, bestV = Infinity;
         for (let t = -1.2; t <= 1.2001; t += 0.01) {
@@ -1549,15 +1547,16 @@ export function chainAnalysis(rows, t, fpsSample, fpsReal, direction = 1, angle 
   // 20ms以内の逆転は誤差の範囲として「ほぼ同時」とみなし、
   // 判定が実行ごとに裏返らないようにする。
   const TOL_MS = 20;
+  const resolution = Math.max(TOL_MS, thigh.uncertaintyMs + shank.uncertaintyMs, shank.uncertaintyMs + foot.uncertaintyMs);
   const strictOk = thighMs <= shankMs && shankMs <= footMs;
-  const orderOk = thighMs <= shankMs + TOL_MS && shankMs <= footMs + TOL_MS;
+  const orderOk = thighMs <= shankMs + resolution && shankMs <= footMs + resolution;
   const chainValid = [thigh, shank, foot].every((p) => Number.isFinite(p.value) && p.value > 0);
   let judgment;
   if (!chainValid) judgment = '力の伝わりは判定できませんでした（データ不足）';
-  else if (strictOk) judgment = '順序は綺麗です（股関節→膝→足）';
-  else if (orderOk) judgment = '順序は概ね綺麗です（ピークがほぼ同時です）';
-  else if (shankMs < thighMs - TOL_MS) judgment = '膝が先に伸びています';
-  else if (footMs < shankMs - TOL_MS) judgment = '足先が先に動いています';
+  else if (strictOk && shankMs-thighMs > resolution && footMs-shankMs > resolution) judgment = 'ピークは大腿、下腿、足先の順です';
+  else if (orderOk) judgment = 'ピークの時間差が小さく、順序は判定保留です';
+  else if (shankMs < thighMs - resolution) judgment = '下腿のピークが大腿より先です';
+  else if (footMs < shankMs - resolution) judgment = '足先が先に動いています';
   else judgment = '力の伝わり方が途切れています';
   // チャート用系列（最大値=1に正規化、インパクト=0ms）
   const series = (arr, peak) => {
@@ -1573,26 +1572,26 @@ export function chainAnalysis(rows, t, fpsSample, fpsReal, direction = 1, angle 
     strictOk: chainValid && strictOk,
     valid: chainValid,
     judgment,
-    toleranceMs: TOL_MS,
+    toleranceMs: TOL_MS, resolutionMs: resolution,
     kickSide: t.kick,
     impactIndex: t.impact,
     impactTimeS: (typeof rows[t.impact].time_actual_s === 'number'
       ? rows[t.impact].time_actual_s : rows[t.impact].time_s),
     fpsSample, fpsReal,
     peaks: [{
-      key: 'thigh', label: '股関節', ms: thighMs,
+      key: 'thigh', label: '大腿', ms: thighMs,
       value: Math.round(thigh.value), uncertaintyMs: thigh.uncertaintyMs,
     }, {
-      key: 'shank', label: '膝（すね）', ms: shankMs,
+      key: 'shank', label: '下腿', ms: shankMs,
       value: Math.round(shank.value), uncertaintyMs: shank.uncertaintyMs,
     }, {
       key: 'foot', label: '足', ms: footMs,
       value: Math.round(foot.value * 10) / 10, uncertaintyMs: foot.uncertaintyMs,
     }],
     series: [{
-      key: 'thigh', label: '股関節', pts: series(thighW, thigh),
+      key: 'thigh', label: '大腿', pts: series(thighW, thigh),
     }, {
-      key: 'shank', label: '膝（すね）', pts: series(shankW, shank),
+      key: 'shank', label: '下腿', pts: series(shankW, shank),
     }, {
       key: 'foot', label: '足', pts: series(footSp, foot),
     }],
@@ -1620,14 +1619,23 @@ function kickTrialMetrics(rows, t, fpsSample, fpsReal, opts) {
     const sm = movingAvg(hx, 3);
     const vals = [];
     for (let i = Math.max(step, c - Math.round(fpsSample * 0.4)); i <= c; i++) {
-      if (i > 0) vals.push(opts.direction * (sm[i] - sm[i - 1]) * fpsReal);
+      if (i > 0) {
+        const dt = (rows[i].time_actual_s ?? rows[i].time_s) - (rows[i-1].time_actual_s ?? rows[i-1].time_s);
+        if (dt > .25/fpsSample && dt < 2.1/fpsSample)
+          vals.push(opts.direction * (sm[i] - sm[i-1]) * fpsReal / (dt*fpsSample));
+      }
     }
-    const v = vals.length ? Math.max(...vals) : null;
+    const v = vals.length ? percentile(vals, 85) : null;
     if (Number.isFinite(v) && scale) lastStepSpeed = Math.round(Math.max(0, v) * scale) / 100;
     if (lastStepSpeed !== null && lastStepSpeed > 12) lastStepSpeed = null; // あり得ない値は判定保留
   }
   // 軸足のすね角度（接地時。正=すねが後ろに倒れている＝ブレーキ）
-  const supportShin = m(c, support + '_shin_angle_deg');
+  let supportShin = m(c, support + '_shin_angle_deg');
+  if (t.plantKnown) {
+    const nearby = finiteVals(col(rows,support+'_shin_angle_deg').slice(Math.max(0,c-1),c+2));
+    if (nearby.length<2 || (Math.min(...nearby)<KICK.issue.shinForwardDeg &&
+        Math.max(...nearby)>=KICK.issue.shinForwardDeg)) supportShin = null;
+  }
   const supportKneePlant = m(c, support + '_knee_angle_deg');
   const impF = (t.impactFloat !== null && t.impactFloat !== undefined) ? t.impactFloat : imp;
   const supportKneeImpact = interpAt(rows, impF, support + '_knee_angle_deg');
@@ -1733,7 +1741,9 @@ function kickEventLines(kind, t, tm, angle) {
   const push = (tone, text) => { lines.push(text); tones.push(tone); };
   const gate = (k) => kickGate(k, angle);
   if (kind === 'step') {
-    if (gate('lastStepSpeed') >= 1 && tm.lastStepSpeed !== null) {
+    if (gate('lastStepSpeed') < 2 && tm.lastStepSpeed !== null) {
+      push('neutral', `最後の一歩の速さ ${tm.lastStepSpeed.toFixed(1)}m/s（参考）`);
+    } else if (tm.lastStepSpeed !== null) {
       if (tm.lastStepSpeed >= KICK.issue.lastStepSlowMs) {
         push('good', `最後の一歩の速さ ${tm.lastStepSpeed.toFixed(1)}m/s。加速して踏み込めている`);
       } else {
@@ -1743,7 +1753,9 @@ function kickEventLines(kind, t, tm, angle) {
       push('neutral', 'この角度では最後の一歩の速さは判定できません');
     }
   } else if (kind === 'contact') {
-    if (gate('supportShin') >= 1 && tm.supportShin !== null) {
+    if (gate('supportShin') === 1 && tm.supportShin !== null) {
+      push('neutral', `軸足のすね ${Math.round(tm.supportShin)}°（参考）`);
+    } else if (gate('supportShin') === 2 && tm.supportShin !== null) {
       if (tm.supportShin >= KICK.issue.shinForwardDeg) {
         push('good', `軸足のすね${Math.round(tm.supportShin)}°、後ろに倒れてブレーキが効いている`);
       } else {
@@ -1760,12 +1772,12 @@ function kickEventLines(kind, t, tm, angle) {
       push('neutral', `軸足の横距離 ${tm.supportLat}cm（参考）`);
     }
     if (tm.supportKneePlant !== null) {
-      push('neutral', `軸足膝${Math.round(tm.supportKneePlant)}°（接地時）。接地直前に膝を伸ばしてブレーキをかける`);
+      push('neutral', `軸足膝${Math.round(tm.supportKneePlant)}°（接地時）`);
     }
   } else if (kind === 'backswing') {
     push('neutral', 'バックスイング最大（参考）。引きの大きさ自体は目標にしない');
-    if (tm.backswingThigh !== null) push('neutral', `${kj}腿の後方への引き ${Math.round(Math.abs(tm.backswingThigh))}°`);
-    if (tm.backswingKneeMin !== null) push('neutral', `${kj}膝の畳み ${Math.round(tm.backswingKneeMin)}°`);
+    if (gate('backswing') >= 0 && tm.backswingThigh !== null) push('neutral', `${kj}腿の後方への引き ${Math.round(Math.abs(tm.backswingThigh))}°`);
+    if (gate('backswing') >= 0 && tm.backswingKneeMin !== null) push('neutral', `${kj}膝の畳み ${Math.round(tm.backswingKneeMin)}°`);
   } else if (kind === 'impact') {
     if (gate('estSpeed') >= 2 && tm.estBall) {
       push('neutral', `推定キック速度 約${tm.estBall.center}km/h（${tm.estBall.low}〜${tm.estBall.high}km/h）`);
@@ -1775,20 +1787,10 @@ function kickEventLines(kind, t, tm, angle) {
     } else {
       push('neutral', '足の速さは判定保留（撮影fpsの設定を確認してください）');
     }
-    if (tm.impactKnee !== null && gate('impactKnee') >= 0) {
-      if (tm.impactKnee >= KICK.issue.impactKneeBentDeg) {
-        push('good', `${kj}膝${Math.round(tm.impactKnee)}°、伸びた位置でボールに当たっている`);
-      } else {
-        push('bad', `${kj}膝${Math.round(tm.impactKnee)}°、曲がったままボールに当たっている。膝が伸びた位置でボールに当てる`);
-      }
-    }
-    if (tm.impactAnkle !== null) {
-      if (tm.impactAnkle >= KICK.issue.impactAnkleSoftDeg) {
-        push('good', `${kj}足首${Math.round(tm.impactAnkle)}°、固めてボールに当たっていて蹴り足が重い`);
-      } else {
-        push('bad', `${kj}足首${Math.round(tm.impactAnkle)}°、足首が負けている。足首を固めてボールに当てる`);
-      }
-    }
+    if (tm.impactKnee !== null && gate('impactKnee') >= 0)
+      push('neutral', `${kj}膝 ${Math.round(tm.impactKnee)}°（映像上の推定）`);
+    if (tm.impactAnkle !== null && gate('impactAnkle') >= 0)
+      push('neutral', `${kj}足首 ${Math.round(tm.impactAnkle)}°（映像上の推定）`);
     if (tm.swingThrough !== null) {
       push('neutral', `振り抜き方向 ${tm.swingThrough}°（参考。フォロースルーは作らない）`);
     }
@@ -1859,12 +1861,87 @@ export function impactSoftWording(kneeBad, ankleBad) {
   };
 }
 
+// For a verified kick the ball clock is authoritative. Do not let another
+// maximum of either foot's speed move the display frame into the run-up.
+function verifiedTrial(rows, fps, fpsReal, info, override, direction) {
+  const times = rows.map(r => r.time_actual_s ?? r.time_s);
+  const { ball, videoW:w, videoH:h, motionTime, contactTime } = info;
+  const nearest = t => times.reduce((a,v,i) => Math.abs(v-t) < Math.abs(times[a]-t) ? i : a, 0);
+  const impact = nearest(ball.stillTime);
+  const moved = nearest(motionTime);
+  if (!(ball.stillTime < contactTime && contactTime < motionTime &&
+        moved > impact && times[impact] < contactTime && times[moved] > contactTime &&
+        Math.abs(times[impact]-ball.stillTime) < .65/fps &&
+        Math.abs(times[moved]-motionTime) < .65/fps)) return [];
+  const leg = median(col(rows, 'leg_full_px'));
+  const radius = ball.r*w;
+  if (!(radius > 0 && leg > 0)) return [];
+  const time = times[impact];
+  const sideScores = ['left','right'].map(side => {
+    const dist = rows.map(r => Math.hypot(r[side+'_toe_full_x']-ball.x*w,
+      r[side+'_toe_full_y']-ball.y*h));
+    const before = median(dist.filter((d,i) => times[i] >= time-.32 && times[i] <= time-.11));
+    const near = finiteVals(dist.filter((d,i) => Math.abs(times[i]-time) <= .055));
+    const approach = before === null ? -Infinity : before - Math.min(...near);
+    return {side, approach, close: Math.min(...near) <= 2.45*radius};
+  }).sort((a,b) => b.approach-a.approach);
+  const selected = override ? sideScores.find(s => s.side === override) : sideScores[0];
+  if (!selected.close || !(selected.approach > .4*radius) ||
+      (!override && selected.approach-sideScores[1].approach < .45*radius)) return [];
+  const kick = selected.side, support = kick === 'left' ? 'right' : 'left';
+  const speeds = footSpeed(rows,kick,fpsReal,direction,false,fps);
+  const peak = finiteVals(speeds.filter((v,i) => Math.abs(times[i]-time) <= .055));
+  if (!peak.length) return [];
+  // Infer plant from shoe height and a sustained stop close to the ball.
+  // Its window is independent of the backswing: either may occur first.
+  const ax = col(rows,support+'_ankle_full_x');
+  const sole = rows.map(r => Math.max(r[support+'_heel_full_y'] ?? -Infinity,
+                                      r[support+'_toe_full_y'] ?? -Infinity));
+  const lo = nearest(Math.max(0,time-1.15));
+  const floor = median(sole.slice(nearest(time-.31), impact));
+  const plantedX = median(ax.slice(nearest(time-.31), impact));
+  const span = Math.max(2,Math.round(.14*fps));
+  let contact = null;
+  if (Number.isFinite(floor) && Number.isFinite(plantedX)) {
+    const planted = i => Math.abs(ax[i]-plantedX) <= .14*leg &&
+      Math.abs(sole[i]-floor) <= .072*leg && rows[i][support+'_ankle_visibility'] >= .35;
+    for (let i=lo; i+span<=impact; i++) {
+      if (!planted(i)) continue;
+      const future = ax.slice(i,i+span);
+      if (future.filter((_,j) => planted(i+j)).length < .7*span) continue;
+      const end = median(ax.slice(i,impact));
+      if (Math.abs(end-ax[i]) > .14*leg) continue;
+      contact=i;
+      break;
+    }
+  }
+  const th = col(rows,kick+'_thigh_lift_deg');
+  const smooth = th.map((_,i) => median(th.slice(Math.max(0,i-2),i+3)));
+  let backswing = null;
+  for (let i=lo; i<impact-1; i++) {
+    if (smooth[i] !== null && (backswing===null || smooth[i] < smooth[backswing])) backswing=i;
+  }
+  if (backswing===null || smooth[impact]===null || smooth[impact]-smooth[backswing]<12) return [];
+  const plantKnown = contact !== null && contact>lo;
+  const c = plantKnown ? contact : backswing;
+  const step = lastStepStart(rows,support,c,fps);
+  const impactFloat = impact + (moved-impact)*(contactTime-time)/(times[moved]-time);
+  return [{kick,support,step,contact:c,plantKnown,backswing,impact,impactFloat,
+    impactTimeS:contactTime, impactMethod:'最後の静止と最初の移動の中間',
+    footSpeedPeak:Math.max(...peak)}];
+}
+
 export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
   const angle = opts.angle || 'side';
   const heightCm = opts.heightCm || KICK.speed.defaultHeightCm;
   const direction = opts.direction || 1;
   const ballInfo = { ball: opts.ball || null, videoW: opts.videoW, videoH: opts.videoH, motionTime: opts.ballMotionTime ?? null, contactTime: opts.ballContactTime ?? null };
-  let trials = findKickTrials(rows, fpsSample, fpsReal, opts.sideOverride || null, direction, angle, ballInfo);
+  const verified = opts.ball?.verified === true;
+  let trials = verified ? verifiedTrial(rows, fpsSample, fpsReal, ballInfo, opts.sideOverride, direction)
+    : findKickTrials(rows, fpsSample, fpsReal, opts.sideOverride || null, direction, angle, ballInfo);
+  if (verified && !trials.length) {
+    throw new Error('ボールの動き出しと足の動きを照合できません。蹴り足とボール位置を手動で確認してください。');
+  }
   if (!trials.length) {
     // 人物が小さい映像等で検出が不安定な場合の緩和リトライ
     // （通常条件で見つかればこちらは使わない）
@@ -1906,7 +1983,23 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     videoH: opts.videoH,
     angle
   };
-  for (const t of trials) t.metrics = kickTrialMetrics(rows, t, fpsSample, fpsReal, mOpts);
+  for (const t of trials) {
+    t.metrics = kickTrialMetrics(rows, t, fpsSample, fpsReal, mOpts);
+    if (kickGate('supportShin',angle)<0) t.metrics.supportShin=null;
+    if (kickGate('impactKnee',angle)<0) t.metrics.impactKnee=null;
+    if (kickGate('backswing',angle)<0) t.metrics.backswingThigh=null;
+    if (t.plantKnown === false) {
+      for (const key of ['lastStepSpeed','supportShin','supportKneePlant','supportSink','supportAP','supportLat'])
+        t.metrics[key] = null;
+    }
+    if (opts.ballSource === 'skip' || opts.timingUnknown) {
+      t.metrics.swingSpeedMs = null;
+      t.metrics.lastStepSpeed = null;
+    }
+    t.metrics.estBall = kickGate('estSpeed', angle) === 2 && !opts.timingUnknown
+      ? combineBallSpeed(estimateBallSpeed(t.metrics.swingSpeedMs),opts.ballDirectMs ?? null,
+        {depthSuspected:!!opts.ballDepthSuspected}) : null;
+  }
   const shown = trials.slice(0, KICK.detect.maxTrialsShown);
   // 分析範囲: 最後の一歩の少し前〜インパクトの少し後（助走→インパクト→振り抜き）
   const segments = (() => {
@@ -1952,6 +2045,7 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
       ],
     ];
     for (const [kind, idx, label, hl, focus] of spec) {
+      if (t.plantKnown === false && (kind === 'step' || kind === 'contact')) continue;
       const evLines = kickEventLines(kind, t, tm, angle);
       events.push({
         kind,
@@ -1964,7 +2058,7 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
         focus,
         timeS: kind === 'impact' && t.impactTimeS !== null && t.impactTimeS !== undefined
           ? t.impactTimeS : rows[idx].time_s,
-        timeText: kind === 'impact' && t.impactTimeS !== null && t.impactTimeS !== undefined
+        timeText: kind === 'impact' && t.impactTimeS !== null && t.impactTimeS !== undefined && t.impactMethod
           ? `${t.impactTimeS.toFixed(3)}秒（補間推定）` : null,
       });
     }
@@ -2057,7 +2151,7 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
   const byId = (id) => KICK.issues.find((x) => x.id === id);
   const I = KICK.issue;
   const found = [];
-  if (kickGate('supportShin', angle) >= 1 && current.supportShin !== null &&
+  if (kickGate('supportShin', angle) === 2 && current.supportShin !== null &&
     current.supportShin < I.shinForwardDeg) {
     found.push({
       ...byId('kick_support_shin_forward'),
@@ -2066,16 +2160,16 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     });
   }
   const chainTrial = shown[0];
-  if (kickGate('chain', angle) >= 1 && chainTrial && chainTrial.metrics.chain.valid && !chainTrial.metrics.chain.orderOk) {
+  if (kickGate('chain', angle) === 2 && chainTrial && chainTrial.metrics.chain.valid && !chainTrial.metrics.chain.orderOk) {
     found.push({
       ...byId('kick_chain_broken'),
       prio: 2,
       valueText: chainTrial.metrics.chain.judgment
     });
   }
-  const kneeBad = kickGate('impactKnee', angle) >= 1
+  const kneeBad = kickGate('impactKnee', angle) === 2
     && current.impactKnee !== null && current.impactKnee < I.impactKneeBentDeg;
-  const ankleBad = kickGate('impactAnkle', angle) >= 1
+  const ankleBad = kickGate('impactAnkle', angle) === 2
     && current.impactAnkle !== null && current.impactAnkle < I.impactAnkleSoftDeg;
   if (kneeBad || ankleBad) {
     const parts = [];
@@ -2084,11 +2178,13 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     found.push({
       ...byId('kick_impact_soft'),
       ...impactSoftWording(kneeBad, ankleBad),
+      label: (kneeBad && ankleBad ? '膝と足首' : kneeBad ? '膝' : '足首') + 'の角度を映像で確認',
+      pointDesc: '接触の前後で角度がどう変わるか、同じ撮影角度の過去のキックと見比べてください。角度だけでは足首の硬さや当たりの強さは分かりません。',
       prio: 3,
       valueText: `インパクト時 ${parts.join(' / ')}`
     });
   }
-  if (kickGate('lastStepSpeed', angle) >= 1 && current.lastStepSpeed !== null &&
+  if (kickGate('lastStepSpeed', angle) === 2 && current.lastStepSpeed !== null &&
     current.lastStepSpeed < I.lastStepSlowMs) {
     found.push({
       ...byId('kick_last_step_slow'),
@@ -2097,10 +2193,11 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     });
   }
   found.sort((a, b) => a.prio - b.prio);
-  const issues = lowDetection ? [] : found.slice(0, 4);
+  const hold = lowDetection || angle !== 'side' || opts.ballSource === 'skip' || trials[0].plantKnown === false || (verified && current.supportShin === null);
+  const issues = hold ? [] : found.slice(0, 4);
   issues.forEach((g, i) => { g.rank = i + 1; });
   const top = issues.length ? issues[0] :
-    (lowDetection ? null : {
+    (hold ? null : {
       ...KICK.maintain,
       valueText: '主指標に大きな崩れなし'
     });
@@ -2109,22 +2206,22 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     top,
     maintain: !issues.length && !!top,
     provisional: true,
-    hold: lowDetection,
+    hold,
     dontList: KICK.dontList,
     provisionalText: 'キックの課題・おすすめドリル・意識ポイントは暫定です。目安は出さず、前回との変化で確かめてください。',
   };
 
-  const notes = lowDetection ?
+  const notes = hold ?
     [{
       chip: '判定保留',
-      text: '検出が少なく判定できません。人物が大きく写る距離で撮り直してください'
+      text: lowDetection ? '人物の検出が不足しています' : angle !== 'side' ? 'この角度では主指標の評価を保留します' : 'ボール位置または軸足の接地を確認してください'
     }] :
     [{
       chip: 'いい点',
       text: !issues.length ?
         '大きな課題は見つかりませんでした。今の形を維持しながら、再現性を高めましょう' :
         chainTrial && chainTrial.metrics.chain.valid && chainTrial.metrics.chain.orderOk ?
-        '力の伝わる順序（股関節→膝→足）がそろっている' :
+        '大腿・下腿・足先のピーク順に明確な逆転はありません' :
         '場面ごとのチェックで軸足とブレーキの形を確認'
     },
     ...(issues.length ? [{
@@ -2135,10 +2232,10 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
       chip: '次に試すこと',
       text: top ? `${top.drill}（意識ポイント：${top.point}）` : '場面ごとのチェックを確認'
     }, ];
-  const cue = lowDetection ? '判定保留：検出が少なく判定できません' : top.point;
-  const cueDesc = lowDetection ? '' : (top.pointDesc || '');
+  const cue = hold ? '判定保留' : top.point;
+  const cueDesc = hold ? notes[0].text : (top.pointDesc || '');
 
-  const estBall = combineBallSpeed(estimateBallSpeed(current.swingSpeedMs), opts.ballDirectMs ?? null, { depthSuspected: !!opts.ballDepthSuspected });
+  const estBall = trials.length === 1 ? trials[0].metrics.estBall : estimateBallSpeed(current.swingSpeedMs);
   const kickSummary = {
     side,
     sideLabel: SIDE_J[side] + '足',
@@ -2163,7 +2260,7 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
     impactKnee: current.impactKnee,
     impactAnkle: current.impactAnkle,
     pelvisTilt: current.pelvisTilt,
-    chain: chainTrial ? chainTrial.metrics.chain : null,
+    chain: chainTrial && kickGate('chain', angle) === 2 && !hold ? chainTrial.metrics.chain : null,
     impactTimeS: shown[0] ? shown[0].impactTimeS : null,
     impactMethod: shown[0] ? shown[0].impactMethod : null,
     hasPrev: !!prev,
@@ -2203,13 +2300,13 @@ export function analyzeKick(rows, fpsSample, fpsReal, opts = {}) {
         redR: red && R !== null,
       };
     };
-    const shinV = medAt(rows, i, t.support + '_shin_angle_deg');
+    const shinV = kickGate('supportShin',angle)<0 || tm.supportShin === null ? null : medAt(rows, i, t.support + '_shin_angle_deg');
     return [
       rowObj('軸足のすね', t.support, shinV,
-        label.startsWith('軸足接地') && shinV !== null && shinV < KICK.issue.shinForwardDeg,
-        label.startsWith('軸足接地') && shinV !== null && shinV >= KICK.issue.shinForwardDeg),
+        kickGate('supportShin',angle) === 2 && label.startsWith('軸足接地') && shinV !== null && shinV < KICK.issue.shinForwardDeg,
+        kickGate('supportShin',angle) === 2 && label.startsWith('軸足接地') && shinV !== null && shinV >= KICK.issue.shinForwardDeg),
       rowObj('軸足膝', t.support, medAt(rows, i, t.support + '_knee_angle_deg')),
-      rowObj('蹴り膝', t.kick, medAt(rows, i, t.kick + '_knee_angle_deg')),
+      rowObj('蹴り膝', t.kick, kickGate('impactKnee',angle)<0 ? null : medAt(rows, i, t.kick + '_knee_angle_deg')),
       rowObj('股関節', t.kick, medAt(rows, i, t.kick + '_hip_angle_deg')),
       rowObj('足首', t.kick, medAt(rows, i, t.kick + '_ankle_angle_deg')),
       rowObj('体幹', null, medAt(rows, i, 'trunk_lean_deg')),

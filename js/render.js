@@ -1,8 +1,8 @@
 /* =====================================================================
  * render.js — 結果描画（集計表・イベントカード・骨格再生・CSV）
  * ===================================================================== */
-import { COLORS, APP } from './config.js?v=0.3.10-test1';
-import { fullLandmarks, firstDetectedIndex, interp, LM_NAMES, median, movingAvg } from './metrics.js?v=0.3.10-test1';
+import { COLORS, APP } from './config.js?v=0.3.11-test1';
+import { fullLandmarks, firstDetectedIndex, interp, LM_NAMES, median, movingAvg } from './metrics.js?v=0.3.11-test1';
 
 const TOL = APP.judgeToleranceDeg;
 
@@ -205,7 +205,7 @@ function renderKickSummary(result) {
   html += '<div class="kick-main">'
     + `<div><span class="kick-main-label">最後の一歩の速さ</span><span class="kick-main-value">${k.lastStepSpeed !== null ? k.lastStepSpeed.toFixed(1) + 'm/s' : '—'}</span></div>`
     + `<div><span class="kick-main-label">軸足のすね角度</span><span class="kick-main-value">${k.supportShin !== null ? Math.round(k.supportShin) + '°' : '—'}</span></div>`
-    + `<div class="kick-main-sub">蹴り足の「重さ」の代理：足首 ${k.impactAnkle !== null ? Math.round(k.impactAnkle) + '°' : '—'}／骨盤の傾き ${k.pelvisTilt !== null ? Math.round(k.pelvisTilt) + '°' : '—'}</div>`
+    + `<div class="kick-main-sub">参考角度　足首 ${k.impactAnkle !== null ? Math.round(k.impactAnkle) + '°' : '—'}／骨盤の傾き ${k.pelvisTilt !== null ? Math.round(k.pelvisTilt) + '°' : '—'}</div>`
     + '</div></div>';
   if (!k.hasPrev) {
     html += '<p class="detect-line">前回の記録がありません。次回から変化が見られます。</p>';
@@ -225,15 +225,15 @@ function renderKickSummary(result) {
   html += '<p class="privacy">軸足位置の測り方：前後は軸足の足首とボール中心の差（正=ボールより奥、負=手前）、'
     + '横は軸足の外側からボール中心までです。軸足距離は誤差が大きく、良し悪しは弾道の意図で変わるため、参考表示のみで判定しません。'
     + `実寸は身長${k.heightCm}cm${k.heightAssumed ? '（未入力のため170cm換算）' : ''}で換算しています。`
-    + '推定キック速度は足の速さ×1.25〜1.40（中心1.3）の暫定換算です。'
-    + 'インパクトの時刻と角度は、つま先とボールの軌道からフレーム間を補間して推定しています（実測ではなく推定です）。'
-    + '表示する場面はボールが動く前の最後のフレームです。</p>';
+    + '球速は足の速さからの暫定換算と、条件がそろった場合の追跡値を用います。'
+    + 'インパクトの時刻と角度は推定値です。'
+    + '静止球の自動検出時は動き出す直前のコマを表示します。</p>';
   // 力の伝わり: チャート＋一言判定（数値は詳細として下に）
   if (k.chain) {
     html += '<div class="chain-block"><h3 class="dl-title chain-title">力の伝わり</h3>'
       + `<p class="chain-judgment">${k.chain.judgment}</p>`
       + chainChartSvg(k.chain)
-      + '<p class="privacy">股関節→膝→足の順にピークが来ると、力の伝わりが綺麗です。'
+      + '<p class="privacy">大腿と下腿の角速度、足先の速さを比較します。力そのものは測定できません。'
       + 'ピークの時刻（インパクト比）：'
       + k.chain.peaks.map((p) => `${p.label} ${p.ms}ms`).join('／')
       + '</p></div>';

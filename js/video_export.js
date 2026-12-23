@@ -12,10 +12,10 @@
  * タイムライン計画（再生/静止の並び）は純粋関数として分離し、
  * ユニットテストで検証する。
  * ===================================================================== */
-import { APP } from './config.js?v=0.3.10-test1';
-import { fullLandmarks, interp, movingAvg, LM_NAMES, firstDetectedIndex } from './metrics.js?v=0.3.10-test1';
-import { drawSkeletonFrame, drawEventPanel, eventTableRows, fitRect, FONT_STACK } from './render.js?v=0.3.10-test1';
-import { yieldPaint, waitPresentedFrame } from './pose.js?v=0.3.10-test1';
+import { APP } from './config.js?v=0.3.11-test1';
+import { fullLandmarks, interp, movingAvg, LM_NAMES, firstDetectedIndex } from './metrics.js?v=0.3.11-test1';
+import { drawSkeletonFrame, drawEventPanel, eventTableRows, fitRect, FONT_STACK } from './render.js?v=0.3.11-test1';
+import { yieldPaint, waitPresentedFrame } from './pose.js?v=0.3.11-test1';
 
 export const UNSUPPORTED_MSG = 'このブラウザでは動画の生成に対応していません。Chrome/Safariの最新版でお試しください。';
 
