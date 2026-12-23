@@ -11,21 +11,25 @@
  * 設定項目は解析前の確認画面に集約し、自動判定の結果を
  * その場で直せるようにする。種目のデフォルトはキック。
  * ===================================================================== */
-import { APP, KICK, parseModeParam, analysisProgressPct } from './config.js?v=0.3.10-test1';
-import { loadLandmarker, loadVideoFile, processVideo, captureFrame, yieldPaint, qualityCheck, assessQuality, isBlackFrame, waitPresentedFrame, scanGrayFrames, detectBallByServer, IS_LOCAL, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio } from './pose.js?v=0.3.10-test1';
-import { buildRows, directionFromHipFull, directionFromSegments, fullLandmarks } from './metrics.js?v=0.3.10-test1';
-import { movingSegments, analyzeSprint, classifyCameraAngle, estimateKickingFoot, analyzeKick, appendHistory, previousSameSide } from './analysis.js?v=0.3.10-test1';
-import { detectBall, detectBallByMotion, isPlausibleBall, BALL_CONF_OK, footTrackFromFrames, ballNearFoot, checkFrameTime, impactCandidates } from './ball.js?v=0.3.10-test1';
-import { renderSummary, renderNotes, renderEvents, rowsToCsv } from './render.js?v=0.3.10-test1';
-import { detectFpsFromFile, snapFps, effectiveSampleFps, sampleFpsFor } from './fps.js?v=0.3.10-test1';
-import { drawReportPages, canvasesToPdfBlob, pdfFilename } from './pdf.js?v=0.3.10-test1';
-import { buildNotionText } from './notion_copy.js?v=0.3.10-test1';
-import { prepareExportData, exportVideo, isExportSupported, buildRealtimeTimeline, buildEventTimeline, UNSUPPORTED_MSG } from './video_export.js?v=0.3.10-test1';
+import { APP, KICK, parseModeParam, analysisProgressPct } from './config.js?v=0.3.11-test1';
+import { kickSeekOffset, loadLandmarker, loadVideoFile, processVideo, captureFrame, yieldPaint, qualityCheck, assessQuality, isBlackFrame, waitPresentedFrame, scanKickVideo, detectBallByServer, IS_LOCAL, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio } from './pose.js?v=0.3.11-test1';
+import { buildRows, directionFromHipFull, directionFromSegments, fullLandmarks } from './metrics.js?v=0.3.11-test1';
+import { movingSegments, analyzeSprint, classifyCameraAngle, estimateKickingFoot, analyzeKick, appendHistory, previousSameSide } from './analysis.js?v=0.3.11-test1';
+import { detectBall, detectBallByMotion, isPlausibleBall, BALL_CONF_OK, footTrackFromFrames, ballNearFoot, checkFrameTime, impactCandidates } from './ball.js?v=0.3.11-test1';
+import { renderSummary, renderNotes, renderEvents, rowsToCsv } from './render.js?v=0.3.11-test1';
+import { detectFpsFromFile, snapFps, effectiveSampleFps, sampleFpsFor } from './fps.js?v=0.3.11-test1';
+import { drawReportPages, canvasesToPdfBlob, pdfFilename } from './pdf.js?v=0.3.11-test1';
+import { buildNotionText } from './notion_copy.js?v=0.3.11-test1';
+import { prepareExportData, exportVideo, isExportSupported, buildRealtimeTimeline, buildEventTimeline, UNSUPPORTED_MSG } from './video_export.js?v=0.3.11-test1';
+
+import { refineBoundary } from './stationary.js?v=0.3.11-test1';
 
 const $ = (id) => document.getElementById(id);
 const video = $('src');
-const HISTORY_KEY = 'pose-web-kick-history-v1';
-const HEIGHT_KEY = 'pose-web-height-cm';
+// End-to-end verification must leave existing settings and recordings intact.
+const verification = new URLSearchParams(location.search).get('verify') === '1';
+const HISTORY_KEY = 'pose-web-test-kick-history-v2';
+const HEIGHT_KEY = 'pose-web-test-height-cm';
 
 /* 種目別リンク: ?mode=sprint|kick で初期種目を指定できる（旧 ?mode=shoot もキック）。
  * 種目を切り替えるとURLも追随する（history.replaceState、再読み込みなし）。 */
@@ -158,7 +162,12 @@ document.querySelectorAll('input[name="angle"]').forEach((r) => {
     if (r.checked) { angle = r.value; angleManual = true; }
   });
 });
+let sideManual = false;
+document.querySelectorAll('input[name="side"]').forEach(r => {
+  r.addEventListener('change', () => { sideManual = !!r.value; });
+});
 function selectedSideOverride() {
+  if (!sideManual && (ballPos?.verified || ballPos?.source === 'tap')) return null;
   const checked = document.querySelector('input[name="side"]:checked');
   return checked && checked.value ? checked.value : null;
 }
@@ -167,11 +176,11 @@ function selectedDirectionOverride() {
   return checked && checked.value ? parseInt(checked.value, 10) : null;
 }
 try {
-  const savedHeight = localStorage.getItem(HEIGHT_KEY);
+  const savedHeight = verification ? null : localStorage.getItem(HEIGHT_KEY);
   if (savedHeight) $('height-input').value = savedHeight;
 } catch (e) { /* 保存できない環境では無視 */ }
 $('height-input').addEventListener('change', () => {
-  try { localStorage.setItem(HEIGHT_KEY, $('height-input').value); } catch (e) { /* ignore */ }
+  try { if (!verification) localStorage.setItem(HEIGHT_KEY, $('height-input').value); } catch (e) { /* ignore */ }
 });
 
 const drop = $('drop');
@@ -220,6 +229,7 @@ async function onFile(file) {
   videoLoaded = false;
   fpsManual = false; // 新しい動画では自動判定し直す
   angleManual = false;
+  sideManual = false;
   playbackFps = null;
   checkPreparedKey = null;
   checkQualityKey = null;
@@ -228,7 +238,7 @@ async function onFile(file) {
   // 確認画面の選択を初期状態に戻す（自動判定で上書きされる）
   document.querySelectorAll('input[name="side"]').forEach((r) => { r.checked = r.value === ''; });
   document.querySelectorAll('input[name="direction"]').forEach((r) => { r.checked = r.value === ''; });
-  document.querySelectorAll('input[name="angle"]').forEach((r) => { r.checked = r.value === 'side'; });
+  document.querySelectorAll('input[name="angle"]').forEach((r) => { r.checked = false; });
   angle = 'side';
   for (const id of ['fps-note', 'angle-note', 'side-note', 'direction-note']) $(id).textContent = '';
   $('check-quality').classList.add('hidden');
@@ -257,6 +267,7 @@ async function autoDetectFps(file) {
   let detected = await detectFpsFromFile(file);
   let fps = detected ? detected.fps : null;
   if (!fps) fps = await estimateFpsByPlayback();
+  if (file !== selectedFile) return;
   if (fps) playbackFps = fps;
   if (!fps || fpsManual) return;
   const snapped = snapFps(fps);
@@ -518,7 +529,7 @@ async function prepareCheckInner() {
   syncBallVideo();
   updateBallMarker();
   const frac = parseInt($('ball-frame').value, 10) / 1000;
-  await showBallFrame(frac, mode === 'kick');
+  await showBallFrame(frac, mode === 'kick' && IS_LOCAL);
   $('ball-panel').scrollIntoView({ behavior: 'smooth', block: 'center' });
   const fileAtStart = selectedFile;
   const modeAtStart = mode;
@@ -549,7 +560,7 @@ async function prepareCheckInner() {
     // 自動判定後の初期表示は最後の一歩の場面（ボール検出の成否によらない）。
     // ボール検出に失敗した場合も足軌道から推定する。人間が判定中に
     // スライダーを触っていたら、その位置を尊重して動かさない。
-    if (mode === 'kick' && !checkUserMovedFrame) {
+    if (mode === 'kick' && !checkUserMovedFrame && ballPos?.source !== 'tap') {
       await positionCheckFrameAtLastStep();
       if (!stillCurrent()) return;
     }
@@ -587,7 +598,7 @@ async function autoDetectBall(stillCurrent, personBoxes, footTrack) {
   try {
     $('ball-status').textContent = 'ボールの動きから位置を探しています…';
     // ローカル版はサーバー側の正確なフレームで検出する（Web版は null）。
-    // 硬い上限: ローカル20秒 / Web15秒。超えたらタップ指定へ回す。
+    // 硬い上限: ローカル20秒 / Web28秒。超えたらタップ指定へ回す。
     let motion = await withTimeout(
       detectBallByServer(KICK.speed.ballDiameterCm, (done, total) => {
         if (total > 0 && stillCurrent() && token === ballFrameToken
@@ -599,43 +610,39 @@ async function autoDetectBall(stillCurrent, personBoxes, footTrack) {
     if (!stillCurrent() || token !== ballFrameToken) return;
     if (ballPos && ballPos.source === 'tap') return;
     if (!motion && !IS_LOCAL) {
-      const gray = await withTimeout(scanGrayFrames(ballVideo, {
-        onProgress: (done, total) => {
-          if (total > 0 && stillCurrent() && token === ballFrameToken
-            && !(ballPos && ballPos.source === 'tap')) {
-            $('ball-status').textContent =
-              `ボールの動きから位置を探しています…（${Math.min(99, Math.round(done / total * 100))}%）`;
+      let expired = false;
+      const stopped = () => expired || !stillCurrent() || ballPos?.source === 'tap';
+      try {
+        motion = await withTimeout(scanKickVideo(objectUrl, {
+          fps: playbackFps || 30, isCancelled: stopped,
+          onProgress: (done, total) => {
+            if (!stopped() && total > 0) $('ball-status').textContent =
+              `静止球と動き出しを確認中…（${Math.min(99, Math.round(done / total * 100))}%）`;
           }
-        },
-      }), 28000);
-      if (!stillCurrent() || token !== ballFrameToken) return;
-      if (ballPos && ballPos.source === 'tap') return;
-      const statics = staticHint ? [{ x: staticHint.x, y: staticHint.y }] : [];
-      motion = detectBallByMotion(gray, {
-        staticCandidates: statics, ballDiameterCm: KICK.speed.ballDiameterCm,
-        personBoxes: personBoxes || undefined,
-        footTrack: footTrack || undefined,
-      });
+        }, frames => detectBallByMotion(frames, { footTrack, requireContact:true }), refineBoundary), 28000);
+      } finally {
+        expired = true;
+      }
+      if (!stillCurrent() || ballPos?.source === 'tap') return;
     }
     if (motion && !isPlausibleBall(motion)) motion = null;
     // 硬い条件②: 動き出しの瞬間に足が触れている距離でなければ採用しない
-    if (motion && footTrack && footTrack.length
-        && !ballNearFoot(motion, footTrack, (video.videoHeight || 9) / (video.videoWidth || 16))) {
+    if (motion && (!footTrack?.length || !ballNearFoot(motion, footTrack, (video.videoHeight || 9) / (video.videoWidth || 16)))) {
       motion = null;
     }
     if (motion) {
-      ballPos = { x: motion.x, y: motion.y, r: motion.r, source: motion.source || 'motion' };
+      ballPos = { x: motion.x, y: motion.y, r: motion.r, source: motion.source || 'motion', stillTime: motion.tImpactFrame, verified: !!motion.refined };
       ballMotionTime = motion.tMotion;
       ballContactTime = (typeof motion.tContact === 'number') ? motion.tContact : null;
       ballDirectMs = motion.ballSpeedMs;
       ballDepthSuspected = !!motion.depthSuspected;
       $('ball-status').textContent =
         '自動で見つけました（丸の位置）。違う場合は画面のボールをタップしてください。'
-        + `（検出の信頼度 ${motion.confidence} / 追跡${motion.trackFrames}フレーム）`;
+        + `（移動前 ${motion.tImpactFrame.toFixed(3)}秒 ／ 動き出し ${motion.tMotion.toFixed(3)}秒）`;
       updateBallMarker();
       // 動き出す直前のフレームを表示して確認しやすくする
       const dur = ballVideo.duration || video.duration;
-      if (dur > 0) {
+      if (dur > 0 && !checkUserMovedFrame) {
         const fracM = Math.max(0, Math.min(1, (motion.tMotion - 0.15) / dur));
         $('ball-frame').value = String(Math.round(fracM * 1000));
         await showBallFrame(fracM, false);
@@ -672,6 +679,7 @@ async function autoDetectPose(stillCurrent, opts = {}) {
     const { frames, width, height, detected } = await processVideo(video, landmarker, {
       stepSec: 1 / CHECK_FPS,
       sequential: mode !== 'kick',
+      seekOffset: mode === 'kick' ? kickSeekOffset(playbackFps) : 0,
       preferPoint: mode === 'kick' && ballPos ? { x: ballPos.x, y: ballPos.y } : null,
       onProgress: (done, total) => {
         $('check-status').textContent =
@@ -807,6 +815,11 @@ async function autoDetectPose(stillCurrent, opts = {}) {
 function finalizeSide({ rows, width, height }) {
     const CHECK_FPS = 10;
     if (!selectedSideOverride()) {
+      if (ballPos?.verified) {
+        document.querySelectorAll('input[name="side"]').forEach(r => { r.checked = !r.value; });
+        $('side-note').textContent = 'インパクト付近で再判定します。手動選択を優先します。';
+        return;
+      }
       const est = estimateKickingFoot(rows, {
         fpsSample: CHECK_FPS, ball: ballPos, ballMotionTime, ballContactTime,
         videoW: width, videoH: height,
@@ -891,7 +904,12 @@ $('ball-overlay').addEventListener('click', (e) => {
   if (!rect.width || !rect.height) return;
   const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
   const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-  ballPos = { x, y, r: ballPos ? ballPos.r : 0.03, source: 'tap' };
+  checkUserMovedFrame = true;
+  ballPos = { x, y, r: 0.03, source: 'tap', tapTime: ballVideo.currentTime };
+  if (!sideManual) {
+    document.querySelectorAll('input[name="side"]').forEach(r => { r.checked = !r.value; });
+    $('side-note').textContent = '指定位置に合わせて解析時に再判定します';
+  }
   ballMotionTime = null; ballContactTime = null;
   ballDirectMs = null; ballDepthSuspected = false;
   $('ball-status').textContent = 'タップで指定しました。';
@@ -913,6 +931,11 @@ $('ball-frame').addEventListener('input', () => onBallFrameInput(false));
 $('ball-frame').addEventListener('change', () => onBallFrameInput(true));
 /* 確認画面で確定した内容を本解析の入力にする。
  * 確認済みの撮影角度・撮影fpsは、本解析側の自動判定で上書きしない。 */
+function angleReady() {
+  if (mode !== 'kick' || document.querySelector('input[name="angle"]:checked')) return true;
+  $('angle-note').textContent = '撮影角度を選択してから解析してください';
+  return false;
+}
 async function confirmCheck() {
   // 進行中の自動判定が同じ動画・推定器を使い終わるまで待つ（競合防止）
   if (preparePromise) { try { await preparePromise; } catch (e) { /* ignore */ } }
@@ -933,11 +956,13 @@ $('ball-confirm').addEventListener('click', () => {
       : 'まず画面のボールをタップするか、「ボール位置なしで解析する」を選んでください。';
     return;
   }
+  if (!angleReady()) return;
   checkCancelled = true; // 進行中の自動判定を打ち切る
   ballFrameToken++;
   confirmCheck();
 });
 $('ball-skip').addEventListener('click', () => {
+  if (!angleReady()) return;
   checkCancelled = true;
   ballFrameToken++;
   ballPos = null; staticHint = null;
@@ -951,13 +976,13 @@ $('ball-skip').addEventListener('click', () => {
 /* ---------- 履歴（キックの前回比） ---------- */
 function loadHistory() {
   try {
-    const raw = localStorage.getItem(HISTORY_KEY);
+    const raw = verification ? null : localStorage.getItem(HISTORY_KEY);
     const arr = raw ? JSON.parse(raw) : [];
     return Array.isArray(arr) ? arr.filter((e) => e && typeof e === 'object') : [];
   } catch (e) { return []; }
 }
 function saveHistory(list) {
-  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch (e) { /* ignore */ }
+  try { if (!verification) localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch (e) { /* ignore */ }
 }
 function fileKeyOf(file) {
   return file ? `${file.name}:${file.size}:${file.lastModified || 0}` : null;
@@ -1067,7 +1092,7 @@ $('history-delete').addEventListener('click', () => {
   const n = loadHistory().length;
   if (!n) return;
   if (!window.confirm(`キックの履歴${n}件を削除しますか？前回比がリセットされます。`)) return;
-  try { localStorage.removeItem(HISTORY_KEY); } catch (e) { /* ignore */ }
+  try { if (!verification) localStorage.removeItem(HISTORY_KEY); } catch (e) { /* ignore */ }
   refreshHistoryUi();
   setStatus('キックの履歴を削除しました。');
 });
@@ -1316,7 +1341,8 @@ async function runAnalysis() {
     const fpsChecked0 = document.querySelector('input[name="fps"]:checked');
     const captureFps0 = fpsChecked0 ? (parseInt(fpsChecked0.value, 10) || 30) : 30;
     // 素材fpsを上限60まで尊重（60fps素材は60/秒。スプリントも同じ）
-    const sampleFps = sampleFpsFor(captureFps0, playbackFps);
+    const sampleFps = mode === 'kick' && playbackFps
+      ? Math.min(60, Math.max(1, Math.round(playbackFps))) : sampleFpsFor(captureFps0, playbackFps);
     // 高速化（テスト版）: 確認画面の骨格再利用・入力サイズ適応・
     // キックの解析範囲の絞り込み。キャッシュは同じファイル+種目の
     // ときだけ使う（寸法照合は processVideo 側でも行う）。
@@ -1344,11 +1370,12 @@ async function runAnalysis() {
         // 順方向再生サンプリングは実行ごとに拾うフレームが変わって
         // 数値が大きくぶれるため、シーク方式に統一する（iOSと同経路）。
         sequential: mode !== 'kick',
+        seekOffset: mode === 'kick' ? kickSeekOffset(playbackFps) : 0,
         // 複数人が写る場合はボールに最も近い人物（キッカー）を追う
         preferPoint: mode === 'kick' && ballPos ? { x: ballPos.x, y: ballPos.y } : null,
         startSec: range ? range.startSec : undefined,
         endSec: range ? range.endSec : undefined,
-        reuseFrames: poseCache
+        reuseFrames: poseCache && !ballPos?.verified
           ? { frames: poseCache.frames, width: poseCache.width, height: poseCache.height }
           : null,
         // インパクト前後（最後の一歩〜振り抜き初期）は再利用せず推定する
@@ -1423,28 +1450,30 @@ async function runAnalysis() {
         segments, direction, angle,
         heightCm: heightProvided ? heightVal : KICK.speed.defaultHeightCm,
         heightProvided,
-        ball: ballPos ? { x: ballPos.x, y: ballPos.y, r: ballPos.r } : null,
-        ballSource: ballPos ? ballPos.source : null,
+        ball: ballPos ? { ...ballPos } : null,
+        ballSource: ballPos ? ballPos.source : 'skip',
+        timingUnknown: !playbackFps,
         ballMotionTime,
         ballContactTime,
-        ballDirectMs,
+        ballDirectMs: ballDirectMs === null ? null : ballDirectMs * fpsReal / sampleFps,
         ballDepthSuspected,
         videoW: width, videoH: height,
         sideOverride: selectedSideOverride(),
         prevEntry: null,
       });
       // 側が確定したので、同じ側の前回記録で前回比を付け直す
-      const prev = previousSameSide(history, result.historyEntry.side, fk);
+      const prev = previousSameSide(history.filter(h => h.angle === angle && h.captureFps === captureFps && h.version === APP.version && h.height === (heightProvided ? heightVal : null)), result.historyEntry.side, fk);
       if (prev) {
         result = analyzeKick(rows, sampleFps, fpsReal, {
           segments, direction, angle,
           heightCm: heightProvided ? heightVal : KICK.speed.defaultHeightCm,
           heightProvided,
-          ball: ballPos ? { x: ballPos.x, y: ballPos.y, r: ballPos.r } : null,
-          ballSource: ballPos ? ballPos.source : null,
+          ball: ballPos ? { ...ballPos } : null,
+          ballSource: ballPos ? ballPos.source : 'skip',
+        timingUnknown: !playbackFps,
           ballMotionTime,
         ballContactTime,
-        ballDirectMs,
+        ballDirectMs: ballDirectMs === null ? null : ballDirectMs * fpsReal / sampleFps,
         ballDepthSuspected,
           videoW: width, videoH: height,
           sideOverride: selectedSideOverride(),
@@ -1452,7 +1481,8 @@ async function runAnalysis() {
         });
       }
       // 履歴に保存（同じ動画の再解析は置き換える）
-      saveHistory(appendHistory(history, {
+      if (!result.guidance.hold && ballPos && playbackFps) saveHistory(appendHistory(history, {
+        captureFps, version: APP.version, height: heightProvided ? heightVal : null,
         date: new Date().toISOString(),
         fileKey: fk,
         side: result.historyEntry.side,
@@ -1486,7 +1516,7 @@ async function runAnalysis() {
       if (!fr || !fr.lm) return null;
       // 名目時刻ではなく、実際に推定したフレームの時刻で画像を取る
       // （でないと人物と骨格がずれる。2026-12-12 ユーザー指摘）
-      const img = await captureFrame(video, fr.tActual ?? fr.t);
+      const img = await captureFrame(video, (fr.tActual ?? fr.t) + (mode === 'kick' ? .25 / Math.max(15, playbackFps || 30) : 0));
       return { img, lmFull: fullLandmarks(fr, width, height), ball: mode === 'kick' ? ballPos : null };
     });
 

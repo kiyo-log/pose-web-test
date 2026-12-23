@@ -237,6 +237,7 @@ export function buildRows(frames, direction) {
                              r1(fr.crop.y0 + P[k][1] * fr.crop.box / OUT)];
         const [hipFx, hipFy] = full(hip), [kneeFx, kneeFy] = full(knee);
         const [footFx, footFy] = full(foot);
+        if (P[s + '_heel']) row[side + '_heel_full_y'] = full(s + '_heel')[1];
         row[side + '_hip_full_x'] = hipFx; row[side + '_hip_full_y'] = hipFy;
         row[side + '_knee_full_x'] = kneeFx; row[side + '_knee_full_y'] = kneeFy;
         row[side + '_toe_full_x'] = footFx; row[side + '_toe_full_y'] = footFy;
