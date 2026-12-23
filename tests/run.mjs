@@ -11,7 +11,7 @@ import { drawSkeleton } from '../js/render.js';
 import { buildRealtimeTimeline, buildEventTimeline, classifyEventLines, pickMimeType, makeFilename, segmentRangesOf, timelineAt, prepareExportData } from '../js/video_export.js';
 import { fitRect, eventTableRows, chainChartSvg, sceneCropRect, drawKeyframe, fmtVal } from '../js/render.js';
 import { pdfFilename } from '../js/pdf.js';
-import { assessQuality, isBlackPixels, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio, normalizeInputSize, buildReuseMap, matchReuseFrame } from '../js/pose.js';
+import { kickSeekOffset, assessQuality, isBlackPixels, pickImpactEstimate, kickAnalysisRange, inputSizeForHeightRatio, normalizeInputSize, buildReuseMap, matchReuseFrame } from '../js/pose.js';
 import { buildNotionText } from '../js/notion_copy.js';
 
 let pass = 0, fail = 0;
@@ -1033,6 +1033,22 @@ console.log('[ball motion reverse detection]');
   ok(footFound && Math.abs(footFound.tMotion - 1.0) < 0.15,
     'foot-anchored motion start near impact', footFound && String(footFound.tMotion));
   // 足が遠くにある映像では、遠くの候補を誤って出さず null（タップ指定）
+  ok(footFound?.verified && footFound.tImpactFrame < footFound.tContact &&
+    footFound.tContact < footFound.tMotion, 'contact estimate inside observed interval');
+  ok(!detectBallByMotion(frames3, {requireContact:true}),
+    'web path holds when no foot observation exists');
+  ok(!detectBallByMotion(frames3, {requireContact:true,footTrack:[]}),
+    'missing feet cannot fall through to motion-only mode');
+  const noKick = frames3.map(f => ({...f,gray:frames3[0].gray}));
+  ok(!detectBallByMotion(noKick, {footTrack}), 'standing ball and moving foot do not suffice');
+  const noFoot = footTrack.map(p=>({...p,right:{...p.right,vis:0}}));
+  ok(!detectBallByMotion(frames3,{footTrack:noFoot}), 'occluded striking foot holds');
+  const bright = frames3.map(f=>({...f,gray:f.gray.map(v=>255-v)}));
+  ok(detectBallByMotion(bright,{footTrack})?.verified, 'stationary detector handles reversed contrast');
+  if (footFound) {
+    const wrongSide = {...footFound,footAnchor:{side:'left'}};
+    ok(!ballNearFoot(wrongSide,footTrack,H/W), 'opposite foot cannot satisfy final gate');
+  }
   const farFoot = footTrack.map((p) => ({
     t: p.t, left: { x: 0.08, y: 0.66 },
     right: { x: p.right.x - 0.3, y: 0.63 },
@@ -1482,6 +1498,37 @@ console.log('[speed hold reason]');
     ok(enforceEventOrder(0, 1, 1, 3, 60) === null,
       'event order null when unrecoverable');
   }
+}
+
+
+{
+  const rows = Array.from({length:12},(_,i)=>({
+    right_toe_full_x: i*i, right_toe_full_y: 2*i, time_actual_s:i/30
+  }));
+  const sub = subFrameImpact(rows,'right',6,30,null,640,360);
+  ok(sub.indexFloat===6 && sub.method===null,'no artificial endpoint velocity peak');
+  const {refineBoundary} = await import('../js/stationary.js');
+  const m={verified:true,x:.5,y:.5,r:.05,tImpactFrame:.53,tMotion:.6,
+    departure:[{x:100,y:50,t:.60},{x:120,y:50,t:.66},{x:140,y:50,t:.72}],scanWidth:320};
+  const read = async t=>{
+    const gray=new Uint8Array(96*96).fill(60);
+    for(let y=0;y<96;y++)for(let x=0;x<96;x++){
+      if(Math.hypot(x-(t<.6?48:86),y-48)<24)gray[y*96+x]=210;
+    }
+    return {t,w:96,h:96,gray};
+  };
+  const refined = await refineBoundary(m,640,360,30,read);
+  ok(refined && Math.abs(refined.tImpactFrame-17/30)<.001 &&
+    Math.abs(refined.tMotion-.6)<.001, 'high resolution scan recovers skipped frame');
+  ok(!await refineBoundary(m,640,360,30,()=>read(.54)), 'repeated timestamps cannot verify motion');
+  ok(!await refineBoundary(m,640,360,30,async t=>({...await read(.42),t})), 'no departure at full resolution holds');
+}
+
+for (const fps of [24, 30, 60, 120, 240]) {
+  const offset = kickSeekOffset(fps);
+  const target = 53/fps;
+  ok(Math.floor((target - 1e-6 + offset)*fps) === 53 && offset < .5/fps,
+    'kick seek stays within the intended frame at ' + fps + ' fps');
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
